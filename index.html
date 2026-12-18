@@ -6,10 +6,11 @@
     LinkedIn: https://www.linkedin.com/in/shashanksinghkalra/
     Email: shashank.kalra@arcadis.com
     Copyright © 2025. All rights reserved.
+    Bug-fix / hardening pass: 2026-12-18 (requires sw.js next to this file)
 -->
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="theme-color" content="#366092">
     <meta name="description" content="Professional time tracking application for managing project timecards">
     
@@ -582,7 +583,7 @@
 
         .total-row {
             font-weight: bold;
-            background: #f8f9fa !important;
+            background: var(--section-bg) !important;
         }
 
         .current-day {
@@ -627,6 +628,23 @@
             opacity: 0.9;
         }
 
+        .alert { white-space: pre-line; }
+        .alert-warning { background: var(--warning-color); color: #000; border: 1px solid var(--warning-color); opacity: 0.95; }
+        .alert-danger { background: var(--danger-color); color: white; border: 1px solid var(--danger-color); opacity: 0.9; }
+        .alert .undo-btn { margin-left: 12px; padding: 4px 12px; border: 2px solid currentColor; background: transparent; color: inherit; border-radius: 4px; font-weight: 700; cursor: pointer; }
+        /* touch devices have no hover: keep the block delete button reachable */
+        @media (hover: none) { .time-block-delete { opacity: 1; } .btn:hover, .action-btn:hover { transform: none; } }
+        /* iPhone notch / home bar */
+        .header { padding-top: max(30px, env(safe-area-inset-top)); }
+        .main-content { padding-bottom: max(30px, env(safe-area-inset-bottom)); }
+        .action-buttons { flex-wrap: wrap; }
+        .mini-window-header { touch-action: none; }
+        @media (max-width: 768px) {
+            .connection-indicator { position: static !important; margin: 8px auto 0 !important; width: fit-content; }
+            .summary-section > div:first-child { flex-wrap: wrap; gap: 10px; }
+            .summary-section > div:first-child > div { flex-wrap: wrap; }
+            .view-toggle { flex-direction: row !important; }
+        }
         .alert-info {
             background: var(--info-color);
             color: white;
@@ -1014,7 +1032,7 @@
         }
 
         .day-total {
-            background: #f8f9fa;
+            background: var(--section-bg);
             border-top: 2px solid #366092;
             padding: 10px;
             text-align: center;
@@ -1027,7 +1045,7 @@
             gap: 15px;
             margin-bottom: 15px;
             padding: 15px;
-            background: #f8f9fa;
+            background: var(--section-bg);
             border-radius: 5px;
             align-items: center;
             flex-wrap: wrap;
@@ -1830,9 +1848,9 @@
         </div>
     </div>
 
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <script defer src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
     <!-- Microsoft Authentication Library for OneDrive sync -->
-    <script src="https://alcdn.msauth.net/browser/2.38.1/js/msal-browser.min.js"></script>
+    <script defer src="https://alcdn.msauth.net/browser/2.38.1/js/msal-browser.min.js"></script>
     <script>
         /**
          * Time Card Tracker - JavaScript
@@ -1900,6 +1918,264 @@
         // Last active task (for quick restart)
         let lastActiveTask = null;
 
+        // ===== Helpers added in the bug-fix pass =====
+        let lastCommentValue = '';      // comment captured when the timer started / last committed
+        let startingTimer = false;      // guards against double-clicking Start
+        let undoSnapshot = null;        // {weekKey, json, label}
+        let timerConflictWarned = false;
+
+        // Week keys use the LOCAL calendar date (toISOString() is UTC and shifted the key by a day in the evening).
+        function localDateKey(d) {
+            const x = new Date(d);
+            return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
+        }
+        function mondayOfDate(d) {
+            const m = new Date(d);
+            m.setHours(0, 0, 0, 0);
+            const g = m.getDay();
+            m.setDate(m.getDate() + (g === 0 ? -6 : 1 - g));
+            return m;
+        }
+        function weekdayIndexOf(d) {
+            const g = new Date(d).getDay();
+            return (g === 0 || g === 6) ? 5 : g;
+        }
+        // Stable per-browser id. A new id on every reload made a restored timer look like it
+        // belonged to "another device", so Stop required OneDrive.
+        function getPersistentDeviceId() {
+            let id = null;
+            try { id = localStorage.getItem('timecard_device_id'); } catch (e) {}
+            if (!id) {
+                id = 'device_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
+                try { localStorage.setItem('timecard_device_id', id); } catch (e) {}
+            }
+            return id;
+        }
+        function esc(v) {
+            return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+        function emptyEntry(pnf, proj, task) {
+            const e = { projectNameFilter: pnf, project: proj, task: task };
+            for (let i = 1; i <= 5; i++) { e[`day${i}_hr`] = '00:00:00'; e[`day${i}_comment`] = ''; e[`day${i}_clocktime`] = ''; }
+            return e;
+        }
+        function sumEntrySeconds(entries) {
+            let s = 0;
+            (entries || []).forEach(e => { for (let i = 1; i <= 5; i++) s += parseHHMMSSToSeconds(e[`day${i}_hr`] || '00:00:00'); });
+            return s;
+        }
+        // Imported / synced numeric project numbers crashed .replace() calls in the table renderer.
+        function normalizeEntries(entries) {
+            return (Array.isArray(entries) ? entries : []).filter(e => e && typeof e === 'object').map(e => {
+                const o = Object.assign({}, e);
+                o.projectNameFilter = String(o.projectNameFilter == null ? '' : o.projectNameFilter);
+                o.project = String(o.project == null ? '' : o.project);
+                o.task = String(o.task == null ? '' : o.task);
+                for (let i = 1; i <= 5; i++) {
+                    o[`day${i}_hr`] = String(o[`day${i}_hr`] || '00:00:00');
+                    o[`day${i}_comment`] = String(o[`day${i}_comment`] == null ? '' : o[`day${i}_comment`]);
+                    o[`day${i}_clocktime`] = String(o[`day${i}_clocktime`] == null ? '' : o[`day${i}_clocktime`]);
+                }
+                return o;
+            });
+        }
+        function splitRanges(str) {
+            return (str || '').split(',').map(r => r.trim()).filter(r => r);
+        }
+        function secondsFromRanges(ranges) {
+            let total = 0;
+            ranges.forEach(range => {
+                const parts = range.split('-').map(x => x.trim());
+                if (parts.length === 2 && parts[0] && parts[1]) {
+                    const a = parseClockTime(parts[0]), b = parseClockTime(parts[1]);
+                    if (a && b && b > a) total += Math.floor((b - a) / 1000);
+                }
+            });
+            return total;
+        }
+        // Union of two entry lists; per day the version with more recorded time wins (never loses time).
+        function mergeWeekEntries(aList, bList) {
+            const map = new Map();
+            const keyOf = e => `${e.projectNameFilter}\u0001${e.project}\u0001${e.task}`;
+            normalizeEntries(aList).forEach(e => map.set(keyOf(e), e));
+            normalizeEntries(bList).forEach(e => {
+                const k = keyOf(e);
+                if (!map.has(k)) { map.set(k, e); return; }
+                const cur = map.get(k);
+                for (let i = 1; i <= 5; i++) {
+                    const sa = parseHHMMSSToSeconds(cur[`day${i}_hr`]), sb = parseHHMMSSToSeconds(e[`day${i}_hr`]);
+                    if (sb > sa || (sb === sa && !cur[`day${i}_clocktime`] && e[`day${i}_clocktime`])) {
+                        cur[`day${i}_hr`] = e[`day${i}_hr`];
+                        cur[`day${i}_clocktime`] = e[`day${i}_clocktime`];
+                        cur[`day${i}_comment`] = e[`day${i}_comment`];
+                    }
+                }
+            });
+            return Array.from(map.values());
+        }
+        // Two versions of the same week: newest updatedAt wins; legacy data without a timestamp is unioned.
+        function mergeWeekObjects(wa, wb) {
+            if (!wa) return wb;
+            if (!wb) return wa;
+            const ta = Date.parse(wa.updatedAt || '') || 0, tb = Date.parse(wb.updatedAt || '') || 0;
+            if (ta && tb && ta !== tb) return ta > tb ? wa : wb;
+            const base = Object.assign({}, ta >= tb ? wa : wb);
+            base.entries = mergeWeekEntries(wa.entries, wb.entries);
+            if (ta || tb) base.updatedAt = new Date(Math.max(ta, tb)).toISOString();
+            return base;
+        }
+        // One-time repair of week keys created by the old UTC bug (merges duplicate keys for the same week).
+        function migrateWeekKeys() {
+            try {
+                const raw = localStorage.getItem(ALL_WEEKS_KEY);
+                if (!raw) return;
+                const all = JSON.parse(raw);
+                const merged = {};
+                let changed = false;
+                Object.keys(all).forEach(k => {
+                    const w = all[k];
+                    if (!w || typeof w !== 'object') { changed = true; return; }
+                    const base = w.weekStart ? new Date(w.weekStart) : new Date(k + 'T12:00:00');
+                    if (isNaN(base)) { merged[k] = w; return; }
+                    const mon = mondayOfDate(base);
+                    const fri = new Date(mon); fri.setDate(mon.getDate() + 4);
+                    const nk = localDateKey(mon);
+                    const fixed = Object.assign({}, w, { weekStart: mon.toISOString(), weekEnd: fri.toISOString(), entries: normalizeEntries(w.entries) });
+                    if (nk !== k) changed = true;
+                    if (!merged[nk]) merged[nk] = fixed;
+                    else { changed = true; merged[nk] = mergeWeekObjects(merged[nk], fixed); }
+                });
+                if (changed) localStorage.setItem(ALL_WEEKS_KEY, JSON.stringify(merged));
+            } catch (e) { console.error('Week key migration skipped:', e); }
+        }
+        // Make sure the in-memory week is the current week (timers always record into the current week).
+        function ensureCurrentWeekLoaded() {
+            const wasOffset = weekOffset;
+            weekOffset = 0;
+            loadData();                       // also refreshes from storage (other tabs / sync)
+            if (wasOffset !== 0) {
+                loadWeekDates();
+                updateSummary();
+                updateWeekView();
+            }
+        }
+        function isEditorOpen() {
+            return !!(document.getElementById('editDialog') || document.getElementById('tableEditDialog') ||
+                      document.getElementById('historyEditorDialog') || document.getElementById('mobileEditModal') ||
+                      document.getElementById('addNewProjectDialog') || document.querySelector('.edit-mode-active'));
+        }
+        // Do not rebuild the week view while the user is dragging / resizing / editing.
+        function refreshWeekViewIfIdle() {
+            try {
+                if (typeof draggedBlock !== 'undefined' && draggedBlock) return;
+                if (typeof resizingBlock !== 'undefined' && resizingBlock) return;
+                if (isEditorOpen()) return;
+                const wv = document.getElementById('weekViewContainer');
+                if (wv && !wv.classList.contains('active')) return;
+                updateWeekView();
+            } catch (e) { /* ignore */ }
+        }
+        function startWeekViewRefresh() {
+            if (!weekViewRefreshInterval) weekViewRefreshInterval = setInterval(refreshWeekViewIfIdle, 30000);
+        }
+        function stopWeekViewRefresh() {
+            if (weekViewRefreshInterval) { clearInterval(weekViewRefreshInterval); weekViewRefreshInterval = null; }
+        }
+        // Everything a freshly started/resumed timer needs (ownership, sync, notifications, persistence).
+        function activateTimerSession() {
+            timerOwnerDeviceId = instanceId;
+            lastCommentValue = (document.getElementById('comment').value || '').trim();
+            startWeekViewRefresh();
+            startRealtimeTimerSync();
+            startActiveTimerNotifications();
+            persistRunningTimerState();
+        }
+        function findOrCreateEntry(list, pnf, proj, task) {
+            let entry = list.find(e => e.projectNameFilter === pnf && e.project === proj && e.task === task);
+            if (!entry) { entry = emptyEntry(pnf, proj, task); list.push(entry); }
+            return entry;
+        }
+        // Credit a time segment to the week it belongs to (the in-memory week, or a stored past week).
+        function addSegmentToWeek(date, secs, range, pnf, proj, task, comment) {
+            const wkKey = localDateKey(mondayOfDate(date));
+            const day = weekdayIndexOf(date);
+            const loadedKey = localDateKey(getWeekDates().monday);
+            let list, store = null;
+            if (wkKey === loadedKey) {
+                list = timeEntries;
+            } else {
+                store = getAllWeeks();
+                const mon = mondayOfDate(date), fri = new Date(mon); fri.setDate(mon.getDate() + 4);
+                if (!store[wkKey]) store[wkKey] = { weekStart: mon.toISOString(), weekEnd: fri.toISOString(), entries: [] };
+                store[wkKey].entries = normalizeEntries(store[wkKey].entries);
+                list = store[wkKey].entries;
+            }
+            const entry = findOrCreateEntry(list, pnf, proj, task);
+            entry[`day${day}_hr`] = formatSecondsToHHMMSS(parseHHMMSSToSeconds(entry[`day${day}_hr`]) + secs);
+            entry[`day${day}_clocktime`] = entry[`day${day}_clocktime`] ? `${entry[`day${day}_clocktime`]}, ${range}` : range;
+            if (comment && !(entry[`day${day}_comment`] || '').split(';').map(c => c.trim()).includes(comment)) {
+                entry[`day${day}_comment`] = entry[`day${day}_comment`] ? `${entry[`day${day}_comment`]}; ${comment}` : comment;
+            }
+            if (store) {
+                store[wkKey].updatedAt = new Date().toISOString();
+                localStorage.setItem(ALL_WEEKS_KEY, JSON.stringify(store));
+            }
+        }
+        // If the timer ran past midnight, credit the earlier days to the days (and weeks) they belong to.
+        function splitRunningTimerAcrossMidnight() {
+            if (startTime === null) return;
+            const start = new Date(startTime);
+            const now = new Date();
+            const today0 = new Date(now); today0.setHours(0, 0, 0, 0);
+            if (start >= today0) return;
+            const pnf = document.getElementById('projectNameFilter').value.trim();
+            const proj = document.getElementById('projectName').value.trim();
+            const task = document.getElementById('taskName').value.trim();
+            const comment = document.getElementById('comment').value.trim();
+            if (!pnf || !proj || !task) return;
+            let cursor = new Date(start);
+            while (cursor < today0) {
+                const next = new Date(cursor); next.setHours(24, 0, 0, 0);
+                const segEnd = next < today0 ? next : today0;
+                const secs = Math.floor((segEnd - cursor) / 1000);
+                if (secs > 0) addSegmentToWeek(cursor, secs, `${formatClockTime(cursor)} - 11:59 PM`, pnf, proj, task, comment);
+                cursor = next;
+            }
+            startTime = today0.getTime();
+            isContinuingLastBlock = false;
+            persistRunningTimerState();
+            showAlert('Timer ran past midnight - time was split across the days it covered.', 'info');
+        }
+        // Undo support for destructive actions
+        function pushUndo(label) {
+            undoSnapshot = { weekKey: localDateKey(getWeekDates().monday), json: JSON.stringify(timeEntries), label: label };
+        }
+        function showUndoAlert(message) {
+            const box = document.getElementById('alertContainer');
+            const div = document.createElement('div');
+            div.className = 'alert alert-success';
+            div.appendChild(document.createTextNode(message));
+            const btn = document.createElement('button');
+            btn.type = 'button'; btn.className = 'undo-btn'; btn.textContent = 'Undo';
+            btn.onclick = undoLastDelete;
+            div.appendChild(btn);
+            box.querySelectorAll('.alert:not(.reminder-alert)').forEach(a => a.remove());
+            box.appendChild(div);
+            setTimeout(() => div.remove(), 15000);
+        }
+        function undoLastDelete() {
+            if (!undoSnapshot) return;
+            if (undoSnapshot.weekKey !== localDateKey(getWeekDates().monday)) {
+                showAlert('Switch back to the week that was edited to undo.', 'warning');
+                return;
+            }
+            timeEntries = JSON.parse(undoSnapshot.json);
+            undoSnapshot = null;
+            saveData(); updateSummary(); updateWeekView();
+            showAlert('Restored.', 'success');
+        }
+        // ===== end helpers =====
+
         function persistRunningTimerState() {
             if (startTime === null) {
                 return;
@@ -1966,9 +2242,7 @@
 
                 timerInterval = setInterval(updateTimerDisplay, 1000);
                 if (!weekViewRefreshInterval) {
-                    weekViewRefreshInterval = setInterval(() => {
-                        try { updateWeekView(); } catch (e) { /* ignore */ }
-                    }, 1000);
+                    weekViewRefreshInterval = setInterval(refreshWeekViewIfIdle, 30000);
                 }
 
                 if (timerOwnerDeviceId === instanceId) {
@@ -1995,6 +2269,7 @@
             
             // Initialize offline support first
             await initializeOfflineSupport();
+            migrateWeekKeys(); // repair week keys saved under UTC dates
             
             loadWeekDates();
             loadHistory();
@@ -2011,19 +2286,21 @@
             setupMiniWindowDrag(); // Setup mini window dragging
             setupWeekNavigation(); // Setup keyboard shortcuts for week navigation
             setupConnectionMonitoring(); // Setup online/offline detection
+            setupRolloverWatch(); // refresh at midnight / new week while the app stays open
+            setupCrossTabSync(); // keep several tabs consistent
             
             // Process any queued offline changes
             await processOfflineQueue();
         };
 
         async function refreshFromCloudOnReturn(reason) {
-            if (!oneDriveAccount || !autoSyncEnabled || !isOnline) {
+            if (!oneDriveAccount || !autoSyncEnabled || !isOnline || syncInProgress) {
                 return;
             }
 
             try {
                 console.log(`🔍 App ${reason} - refreshing from OneDrive...`);
-                await syncFromOneDriveEnhanced();
+                await syncFromOneDriveEnhanced({ silent: true });
             } catch (error) {
                 console.error(`❌ Error refreshing from cloud on ${reason}:`, error);
             }
@@ -2129,9 +2406,7 @@
                 startActiveTimerNotifications();
 
                 if (!weekViewRefreshInterval) {
-                    weekViewRefreshInterval = setInterval(() => {
-                        try { updateWeekView(); } catch (e) { /* ignore */ }
-                    }, 1000);
+                    weekViewRefreshInterval = setInterval(refreshWeekViewIfIdle, 30000);
                 }
 
                 if (miniWindowActive) {
@@ -2179,64 +2454,61 @@
 
         // Enforce single instance - prevent multiple tabs/windows
         function enforceSingleInstance() {
-            // Generate unique instance ID
-            instanceId = 'instance_' + Date.now() + '_' + Math.random();
-            
-            // Check if another instance exists
-            const existingInstanceId = localStorage.getItem(INSTANCE_KEY);
-            const lastHeartbeat = parseInt(localStorage.getItem(HEARTBEAT_KEY)) || 0;
-            const now = Date.now();
-            
-            // If another instance exists and is active (heartbeat within last 3 seconds)
-            if (existingInstanceId && existingInstanceId !== instanceId && (now - lastHeartbeat) < 3000) {
-                // Another instance is running - close this one immediately
-                window.close();
-                
-                // If window.close() doesn't work (e.g., not opened by script), redirect to blank
-                setTimeout(() => {
-                    window.location = 'about:blank';
-                }, 100);
-                
-                return false;
-            }
-            
-            // This is the active instance
-            localStorage.setItem(INSTANCE_KEY, instanceId);
-            localStorage.setItem(HEARTBEAT_KEY, now.toString());
-            
-            // Send heartbeat every second
-            heartbeatInterval = setInterval(() => {
-                localStorage.setItem(HEARTBEAT_KEY, Date.now().toString());
-            }, 1000);
-            
-            // Clean up on window close/unload
-            window.addEventListener('beforeunload', () => {
-                const currentInstanceId = localStorage.getItem(INSTANCE_KEY);
-                if (currentInstanceId === instanceId) {
-                    localStorage.removeItem(INSTANCE_KEY);
-                    localStorage.removeItem(HEARTBEAT_KEY);
-                }
-                if (heartbeatInterval) {
-                    clearInterval(heartbeatInterval);
-                }
-            });
-            
-            // Listen for storage events (another tab trying to become active)
-            window.addEventListener('storage', (e) => {
-                if (e.key === INSTANCE_KEY) {
-                    const currentInstanceId = localStorage.getItem(INSTANCE_KEY);
-                    // If another instance took over, close this one
-                    if (currentInstanceId && currentInstanceId !== instanceId) {
-                        clearInterval(heartbeatInterval);
-                        window.close();
-                        setTimeout(() => {
-                            window.location = 'about:blank';
-                        }, 100);
-                    }
-                }
-            });
-            
+            // The old version closed/blanked other tabs (and could blank a tab with a RUNNING timer when the
+            // browser throttled its heartbeat). Tabs now stay open, stay in sync and show a warning instead.
+            instanceId = getPersistentDeviceId();
+            try {
+                localStorage.removeItem(INSTANCE_KEY);
+                localStorage.removeItem(HEARTBEAT_KEY);
+            } catch (e) { /* ignore */ }
+            try {
+                const bc = new BroadcastChannel('timecard-tracker');
+                bc.onmessage = (ev) => {
+                    if (ev.data === 'hello') bc.postMessage('here');
+                    if (ev.data === 'hello' || ev.data === 'here') showMultiTabWarning();
+                };
+                bc.postMessage('hello');
+            } catch (e) { /* BroadcastChannel unsupported */ }
             return true;
+        }
+        function showMultiTabWarning() {
+            if (document.getElementById('multiTabWarn')) return;
+            const box = document.getElementById('alertContainer');
+            if (!box) return;
+            const d = document.createElement('div');
+            d.id = 'multiTabWarn';
+            d.className = 'alert alert-warning';
+            d.textContent = '⚠️ Time Card Tracker is also open in another tab/window. Run the timer in only one of them.';
+            box.parentNode.insertBefore(d, box);
+        }
+        function setupCrossTabSync() {
+            window.addEventListener('storage', (e) => {
+                if ((e.key === STORAGE_KEY || e.key === ALL_WEEKS_KEY) && startTime === null && !isEditorOpen()) {
+                    loadData();
+                    updateSummary();
+                    refreshWeekViewIfIdle();
+                }
+                if (e.key === HISTORY_KEY) { loadHistory(); updateDropdowns(); }
+            });
+        }
+        function setupRolloverWatch() {
+            let lastDay = new Date().toDateString();
+            let lastWeek = localDateKey(mondayOfDate(new Date()));
+            const check = () => {
+                const nowDay = new Date().toDateString();
+                if (nowDay === lastDay) return;
+                lastDay = nowDay;
+                const nowWeek = localDateKey(mondayOfDate(new Date()));
+                if (nowWeek !== lastWeek) {
+                    lastWeek = nowWeek;
+                    if (weekOffset === 0 && startTime === null) loadData();
+                }
+                loadWeekDates();
+                updateSummary();
+                refreshWeekViewIfIdle();
+            };
+            setInterval(check, 60000);
+            document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
         }
 
         // Setup idle notifications
@@ -2244,27 +2516,25 @@
         let notificationPermissionRequested = false;
 
         function setupIdleNotifications() {
-            // Request notification permission
-            if ('Notification' in window && Notification.permission === 'default') {
-                Notification.requestPermission().then(permission => {
-                    if (permission === 'granted') {
-                        notificationPermissionRequested = true;
-                        startIdleCheck();
-                    }
-                });
-            } else if (Notification.permission === 'granted') {
+            startIdleCheck();
+            if ('Notification' in window && Notification.permission === 'granted') {
                 notificationPermissionRequested = true;
-                startIdleCheck();
             }
-
-            // Also start checking even if permission denied (will show in-app alerts)
-            if (Notification.permission === 'denied') {
-                startIdleCheck();
-            }
+        }
+        // Permission can only be requested from a user gesture, so this is called from Start Timer.
+        function requestNotificationPermissionOnce() {
+            try {
+                if ('Notification' in window && Notification.permission === 'default' && !notificationPermissionRequested) {
+                    notificationPermissionRequested = true;
+                    const p = Notification.requestPermission();
+                    if (p && p.catch) p.catch(() => {});
+                }
+            } catch (e) { /* ignore */ }
         }
 
         function startIdleCheck() {
             // Check every 5 minutes if timer is not running
+            if (idleNotificationInterval) clearInterval(idleNotificationInterval);
             idleNotificationInterval = setInterval(() => {
                 if (startTime === null) {
                     // Timer is not running
@@ -2313,7 +2583,6 @@
                             Dismiss
                         </button>
                     `;
-                    alertDiv.innerHTML = '';
                     alertDiv.appendChild(reminderDiv);
                     
                     // Auto-remove after 30 seconds
@@ -2425,122 +2694,25 @@
 
         // Register service worker for PWA installation
         function registerServiceWorker() {
-            if ('serviceWorker' in navigator) {
-                // Enhanced service worker with offline caching
-                const swCode = `
-                    const CACHE_NAME = 'timecard-tracker-v1';
-                    const CACHE_URLS = [
-                        './',
-                        './index.html',
-                        './manifest.json',
-                        'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js'
-                    ];
-                    
-                    // Install event - cache resources
-                    self.addEventListener('install', (event) => {
-                        console.log('Service Worker: Installing...');
-                        event.waitUntil(
-                            caches.open(CACHE_NAME)
-                                .then(cache => {
-                                    console.log('Service Worker: Caching app resources');
-                                    return cache.addAll(CACHE_URLS).catch(err => {
-                                        console.error('Service Worker: Cache addAll error', err);
-                                        // Continue even if some resources fail to cache
-                                        return Promise.resolve();
-                                    });
-                                })
-                                .then(() => self.skipWaiting())
-                        );
-                    });
-                    
-                    // Activate event - clean up old caches
-                    self.addEventListener('activate', (event) => {
-                        console.log('Service Worker: Activating...');
-                        event.waitUntil(
-                            caches.keys().then(cacheNames => {
-                                return Promise.all(
-                                    cacheNames.map(cacheName => {
-                                        if (cacheName !== CACHE_NAME) {
-                                            console.log('Service Worker: Deleting old cache', cacheName);
-                                            return caches.delete(cacheName);
-                                        }
-                                    })
-                                );
-                            }).then(() => self.clients.claim())
-                        );
-                    });
-                    
-                    // Fetch event - serve from cache when offline, network when online
-                    self.addEventListener('fetch', (event) => {
-                        // Skip non-GET requests
-                        if (event.request.method !== 'GET') {
-                            return;
-                        }
-                        
-                        event.respondWith(
-                            // Try network first
-                            fetch(event.request)
-                                .then(response => {
-                                    // If successful, clone and cache the response
-                                    if (response.status === 200) {
-                                        const responseClone = response.clone();
-                                        caches.open(CACHE_NAME).then(cache => {
-                                            cache.put(event.request, responseClone);
-                                        });
-                                    }
-                                    return response;
-                                })
-                                .catch(() => {
-                                    // Network failed, try cache
-                                    return caches.match(event.request).then(cachedResponse => {
-                                        if (cachedResponse) {
-                                            console.log('Service Worker: Serving from cache', event.request.url);
-                                            return cachedResponse;
-                                        }
-                                        // If not in cache, return a basic offline response
-                                        return new Response('Offline - content not available', {
-                                            status: 503,
-                                            statusText: 'Service Unavailable',
-                                            headers: new Headers({
-                                                'Content-Type': 'text/plain'
-                                            })
-                                        });
-                                    });
-                                })
-                        );
-                    });
-                    
-                    // Handle messages from the main app
-                    self.addEventListener('message', (event) => {
-                        if (event.data === 'skipWaiting') {
-                            self.skipWaiting();
-                        }
-                    });
-                `;
-                
-                const blob = new Blob([swCode], { type: 'application/javascript' });
-                const swUrl = URL.createObjectURL(blob);
-                
-                navigator.serviceWorker.register(swUrl)
-                    .then(registration => {
-                        console.log('Service Worker registered successfully with enhanced offline support');
-                        
-                        // Check for updates
-                        registration.addEventListener('updatefound', () => {
-                            const newWorker = registration.installing;
-                            newWorker.addEventListener('statechange', () => {
-                                if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
-                                    // New service worker available
-                                    console.log('New service worker available');
-                                    showAlert('New version available. Refresh to update.', 'info');
-                                }
-                            });
-                        });
-                    })
-                    .catch(error => {
-                        console.log('Service Worker registration failed:', error);
-                    });
+            if (!('serviceWorker' in navigator) || location.protocol === 'file:') return;
+            if (navigator.storage && navigator.storage.persist) {
+                navigator.storage.persist().catch(() => {});
             }
+            // Browsers reject service workers loaded from blob: URLs, so the old inline worker never registered.
+            // The worker now lives in ./sw.js (same folder as index.html).
+            navigator.serviceWorker.register('./sw.js')
+                .then(registration => {
+                    registration.addEventListener('updatefound', () => {
+                        const newWorker = registration.installing;
+                        if (!newWorker) return;
+                        newWorker.addEventListener('statechange', () => {
+                            if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+                                showAlert('New version available. Refresh to update.', 'info');
+                            }
+                        });
+                    });
+                })
+                .catch(error => console.log('Service Worker registration failed:', error));
         }
 
         // Get week dates (Monday to Friday)
@@ -2555,6 +2727,7 @@
             
             // Apply week offset (7 days per week)
             monday.setDate(monday.getDate() + (weekOffset * 7));
+            monday.setHours(0, 0, 0, 0); // midnight, so dates/keys never drift with time of day
             
             const friday = new Date(monday);
             friday.setDate(monday.getDate() + 4);
@@ -2592,19 +2765,7 @@
         // Navigate between weeks
         function navigateWeek(direction) {
             weekOffset += direction;
-            
-            // Load data for the selected week
-            const { monday } = getWeekDates();
-            const weekKey = monday.toISOString().split('T')[0];
-            const allWeeks = getAllWeeks();
-            
-            if (allWeeks[weekKey]) {
-                timeEntries = allWeeks[weekKey].entries || [];
-            } else {
-                timeEntries = [];
-            }
-            
-            // Update displays
+            loadData();
             loadWeekDates();
             updateSummary();
             updateWeekView();
@@ -2613,29 +2774,17 @@
         // Setup week navigation keyboard shortcuts
         function setupWeekNavigation() {
             document.addEventListener('keydown', function(e) {
-                // Only handle if not typing in an input field
-                if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') {
-                    return;
-                }
-                
-                // Left arrow or Ctrl+Left: Previous week
-                if ((e.key === 'ArrowLeft' && e.ctrlKey) || (e.key === 'ArrowLeft' && !e.shiftKey && !e.altKey)) {
-                    e.preventDefault();
-                    navigateWeek(-1);
-                }
-                // Right arrow or Ctrl+Right: Next week
-                else if ((e.key === 'ArrowRight' && e.ctrlKey) || (e.key === 'ArrowRight' && !e.shiftKey && !e.altKey)) {
-                    e.preventDefault();
-                    navigateWeek(1);
-                }
-                // Home key: Return to current week
+                const t = e.target;
+                const tag = t && t.tagName;
+                if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || (t && t.isContentEditable)) return;
+                if (isEditorOpen()) return;
+                if (e.altKey || e.shiftKey || e.metaKey) return;
+                if (e.key === 'ArrowLeft') { e.preventDefault(); navigateWeek(-1); }
+                else if (e.key === 'ArrowRight') { e.preventDefault(); navigateWeek(1); }
                 else if (e.key === 'Home' && weekOffset !== 0) {
                     e.preventDefault();
                     weekOffset = 0;
-                    loadData();
-                    loadWeekDates();
-                    updateSummary();
-                    updateWeekView();
+                    loadData(); loadWeekDates(); updateSummary(); updateWeekView();
                 }
             });
         }
@@ -3116,9 +3265,7 @@
                 
                 // Refresh week view periodically
                 if (!weekViewRefreshInterval) {
-                    weekViewRefreshInterval = setInterval(() => {
-                        try { updateWeekView(); } catch (e) { /* ignore */ }
-                    }, 1000);
+                    weekViewRefreshInterval = setInterval(refreshWeekViewIfIdle, 30000);
                 }
                 
                 // Update mini window if active
@@ -3154,6 +3301,7 @@
                     const cloudData = await response.json();
                     
                     // Mark that timer switched devices
+                    cloudData.timerState = cloudData.timerState || { isRunning: true, startTime: startTime };
                     cloudData.timerState.deviceId = instanceId;
                     cloudData.timerState.switchedFrom = remoteTimerInfo.deviceId;
                     cloudData.timerState.switchedAt = new Date().toISOString();
@@ -3179,6 +3327,12 @@
         }
 
         async function startTimer() {
+            if (startTime !== null || startingTimer) return;   // double-click guard
+            startingTimer = true;
+            requestNotificationPermissionOnce();
+            try { await startTimerInner(); } finally { startingTimer = false; }
+        }
+        async function startTimerInner() {
             // Check if there's an active timer on another device
             if (oneDriveAccount && autoSyncEnabled && isOnline) {
                 try {
@@ -3289,6 +3443,7 @@
                 document.getElementById('comment').value = comment;
             }
 
+            lastCommentValue = comment;
             // Save to history
             addToHistory(projectNameFilter, project, task, comment);
 
@@ -3316,9 +3471,7 @@
             timerInterval = setInterval(updateTimerDisplay, 1000);
             // Refresh week view periodically so the running timer is visible
             if (!weekViewRefreshInterval) {
-                weekViewRefreshInterval = setInterval(() => {
-                    try { updateWeekView(); } catch (e) { /* ignore */ }
-                }, 1000); // every 1 second for smooth live update
+                weekViewRefreshInterval = setInterval(refreshWeekViewIfIdle, 30000); // every 1 second for smooth live update
             }
             showAlert(`Timer started for ${projectNameFilter} - ${project} - ${task} at ${startClockTime}`, 'success');
             
@@ -3434,6 +3587,7 @@
 
             // If timer is mirrored from another device, claim ownership first.
             if (timerOwnerDeviceId && timerOwnerDeviceId !== instanceId) {
+              try {
                 await switchTimerToThisDevice({
                     startTime: startTime,
                     projectNameFilter: document.getElementById('projectNameFilter').value,
@@ -3443,7 +3597,11 @@
                     deviceId: timerOwnerDeviceId,
                     lastUpdate: new Date().toISOString()
                 });
+              } catch (e) { console.warn('Could not claim mirrored timer (offline?) - stopping locally:', e); }
             }
+            // Timers always record into the current week, even if the user browsed to another week meanwhile
+            ensureCurrentWeekLoaded();
+            splitRunningTimerAcrossMidnight();
 
             clearInterval(timerInterval);
             const endTime = Date.now();
@@ -3532,6 +3690,7 @@
 
             saveData();
             updateSummary();
+            updateWeekView();
             
             // Reset timer UI but keep the form values
             clearInterval(timerInterval);
@@ -4240,6 +4399,11 @@
         // Reset timer (clear form and timer)
         function resetTimer() {
             clearInterval(timerInterval);
+            stopRealtimeTimerSync();
+            stopActiveTimerNotifications();
+            stopWeekViewRefresh();
+            clearRunningTimerState();
+            timerOwnerDeviceId = null;
             startTime = null;
             manualTimeOffset = 0;
             document.getElementById('timerDisplay').textContent = '00:00:00';
@@ -4321,7 +4485,7 @@
                 return;
             }
 
-            const currentDay = getCurrentWeekday();
+            const currentDay = weekOffset === 0 ? getCurrentWeekday() : 0;
             const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
 
             // Calculate daily totals
@@ -4375,16 +4539,16 @@
                     // Show project name only on first row of each group
                     if (index === 0) {
                         const projectName = entry.projectNameFilter || 'Uncategorized';
-                        html += `<td rowspan="${entries.length}" onclick="copyToClipboard('${projectName.replace(/'/g, "\\'")}', this)" style="cursor: pointer;" title="Click to copy">
-                            <span>${projectName}</span>
+                        html += `<td rowspan="${entries.length}" onclick="copyToClipboard(this.dataset.copy, this)" data-copy="${esc(projectName)}" style="cursor: pointer;" title="Click to copy">
+                            <span>${esc(projectName)}</span>
                         </td>`;
                     }
                     
-                    html += `<td onclick="copyToClipboard('${entry.project.replace(/'/g, "\\'")}', this)" style="cursor: pointer;" title="Click to copy">
-                        <span>${entry.project}</span>
+                    html += `<td onclick="copyToClipboard(this.dataset.copy, this)" data-copy="${esc(entry.project)}" style="cursor: pointer;" title="Click to copy">
+                        <span>${esc(entry.project)}</span>
                     </td>`;
-                    html += `<td onclick="copyToClipboard('${entry.task.replace(/'/g, "\\'")}', this)" style="cursor: pointer;" title="Click to copy">
-                        <span>${entry.task}</span>
+                    html += `<td onclick="copyToClipboard(this.dataset.copy, this)" data-copy="${esc(entry.task)}" style="cursor: pointer;" title="Click to copy">
+                        <span>${esc(entry.task)}</span>
                     </td>`;
                     
                     for (let i = 1; i <= 5; i++) {
@@ -4402,8 +4566,8 @@
                             html += `<span class="hours">${timeStr}</span>`;
                             html += `</div>`;
                             if (comment) {
-                                html += `<div style="cursor: pointer; margin-top: 5px;" onclick="event.stopPropagation(); copyToClipboard('${comment.replace(/'/g, "\\'")}', this)" title="Click to copy comment">`;
-                                html += `<span class="comment" data-comment-row="${rowId}">${comment}</span>`;
+                                html += `<div style="cursor: pointer; margin-top: 5px;" onclick="event.stopPropagation(); copyToClipboard(this.dataset.copy, this)" data-copy="${esc(comment)}" title="Click to copy comment">`;
+                                html += `<span class="comment" data-comment-row="${rowId}">${esc(comment)}</span>`;
                                 html += `</div>`;
                             }
                         } else {
@@ -4547,9 +4711,9 @@
                         // Project info and time
                         cardsHtml += `<div style="display: flex; justify-content: space-between; align-items: start; margin-bottom: 8px;">`;
                         cardsHtml += `<div style="flex: 1;">`;
-                        cardsHtml += `<div style="font-weight: 600; color: var(--text-color); margin-bottom: 4px;">${item.entry.projectNameFilter || 'Uncategorized'}</div>`;
-                        cardsHtml += `<div style="font-size: 0.85em; color: var(--text-secondary);">Project: ${item.entry.project}</div>`;
-                        cardsHtml += `<div style="font-size: 0.85em; color: var(--text-secondary);">Task: ${item.entry.task}</div>`;
+                        cardsHtml += `<div style="font-weight: 600; color: var(--text-color); margin-bottom: 4px;">${esc(item.entry.projectNameFilter || 'Uncategorized')}</div>`;
+                        cardsHtml += `<div style="font-size: 0.85em; color: var(--text-secondary);">Project: ${esc(item.entry.project)}</div>`;
+                        cardsHtml += `<div style="font-size: 0.85em; color: var(--text-secondary);">Task: ${esc(item.entry.task)}</div>`;
                         cardsHtml += `</div>`;
                         
                         // Time display
@@ -4562,15 +4726,15 @@
                         
                         // Comment if exists
                         if (item.comment) {
-                            cardsHtml += `<div style="font-size: 0.85em; color: var(--text-secondary); font-style: italic; padding: 8px; background: var(--section-bg); border-radius: 4px; margin-bottom: 8px;" onclick="copyToClipboard('${item.comment.replace(/'/g, "\\'")}', this)" title="Tap to copy">`;
-                            cardsHtml += `💬 ${item.comment}`;
+                            cardsHtml += `<div style="font-size: 0.85em; color: var(--text-secondary); font-style: italic; padding: 8px; background: var(--section-bg); border-radius: 4px; margin-bottom: 8px;" onclick="copyToClipboard(this.dataset.copy, this)" data-copy="${esc(item.comment)}" title="Tap to copy">`;
+                            cardsHtml += `💬 ${esc(item.comment)}`;
                             cardsHtml += `</div>`;
                         }
                         
                         // Clock time if exists
                         if (item.clockTime) {
                             cardsHtml += `<div style="font-size: 0.8em; color: var(--text-secondary); margin-bottom: 8px;">`;
-                            cardsHtml += `🕐 ${item.clockTime}`;
+                            cardsHtml += `🕐 ${esc(item.clockTime)}`;
                             cardsHtml += `</div>`;
                         }
                         
@@ -4634,7 +4798,7 @@
                 if (!confirm('A timer is already running. Do you want to stop it and start a new one?')) {
                     return;
                 }
-                stopTimer();
+                await stopTimer();
             }
 
             const entry = timeEntries[entryIndex];
@@ -4706,7 +4870,7 @@
                     // Parse the last end time
                     const lastEndTime = parseClockTime(lastEnd);
                     if (lastEndTime) {
-                        customStartTime = lastEndTime.getTime();
+                        customStartTime = Math.min(lastEndTime.getTime(), Date.now());
                         isContinuingLastBlock = true; // Set flag
                         showAlert(`Continuing from ${lastEnd}`, 'info');
                     }
@@ -4743,6 +4907,7 @@
                     
                     // Set up timer interval
                     timerInterval = setInterval(updateTimerDisplay, 1000);
+                activateTimerSession();
                     
                     // Set up mini window if active
                     if (miniWindowActive) {
@@ -4751,11 +4916,7 @@
                     
                     // Set up periodic week view refresh
                     if (!weekViewRefreshInterval) {
-                        weekViewRefreshInterval = setInterval(() => {
-                            if (startTime !== null) {
-                                updateWeekView();
-                            }
-                        }, 5000);
+                        weekViewRefreshInterval = setInterval(refreshWeekViewIfIdle, 30000);
                     }
                 } else {
                     // Start timer normally from now
@@ -4765,47 +4926,14 @@
         }
 
         // Find an entry by keys and resume it (used by week-view time-block record buttons)
-        function resumeEntryByKeys(projectName, task, startTime, endTime, dayIndex) {
-            // Normalize inputs
-            projectName = projectName || '';
-            task = task || '';
-            startTime = startTime || '';
-            endTime = endTime || '';
-
-            // Search through timeEntries to find a matching entry (exact match)
-            for (let i = 0; i < timeEntries.length; i++) {
-                const e = timeEntries[i];
-                const eStart = e[`day${dayIndex}_clocktime`] ? (e[`day${dayIndex}_clocktime`].split(',').pop().trim()) : '';
-                // eStart may be in format "HH:MM AM - HH:MM PM"; compare start/end strings too if provided
-                if ((e.projectNameFilter || '') === projectName && (e.task || '') === task) {
-                    // If we have exact start/end times in the block, prefer exact match
-                    if (startTime && endTime) {
-                        // Compare stored clocktimes for the day (contains ranges), try to match the last range
-                        if (eStart && eStart.includes(startTime) && eStart.includes(endTime)) {
-                            resumeEntry(i);
-                            return true;
-                        }
-                    } else {
-                        // No exact times provided — resume on project/task/day match
-                        if (e.dayIndex == dayIndex || typeof e.dayIndex === 'undefined') {
-                            resumeEntry(i);
-                            return true;
-                        }
-                    }
-                }
-            }
-
-            // Fallback: match by project and task only
-            for (let i = 0; i < timeEntries.length; i++) {
-                const e = timeEntries[i];
-                if ((e.projectNameFilter || '') === projectName && (e.task || '') === task) {
-                    resumeEntry(i);
-                    return true;
-                }
-            }
-
-            alert('Could not find matching entry to resume.');
-            return false;
+        function resumeEntryByKeys(projectName, task, startTimeStr, endTimeStr, dayIndex, projectNumber) {
+            const e = findBlockEntry(projectName || '', projectNumber || '', task || '');
+            if (!e) { showAlert('Could not find matching entry to resume.', 'error'); return false; }
+            resumeEntry(timeEntries.indexOf(e));
+            return true;
+        }
+        function resumeBlock(block) {
+            resumeEntryByKeys(block.dataset.project, block.dataset.task, block.dataset.start, block.dataset.end, parseInt(block.dataset.day), block.dataset.projnum);
         }
 
         // Resume last job (used by PiP window)
@@ -4965,7 +5093,7 @@
                         // Parse the last end time
                         const lastEndTime = parseClockTime(lastEnd);
                         if (lastEndTime) {
-                            customStartTime = lastEndTime.getTime();
+                            customStartTime = Math.min(lastEndTime.getTime(), Date.now());
                             isContinuingLastBlock = true;
                         }
                     } else {
@@ -4996,6 +5124,7 @@
             
             // Set up timer interval
             timerInterval = setInterval(updateTimerDisplay, 1000);
+                activateTimerSession();
             
             // Set up mini window if active
             if (miniWindowActive) {
@@ -5004,11 +5133,7 @@
             
             // Set up periodic week view refresh
             if (!weekViewRefreshInterval) {
-                weekViewRefreshInterval = setInterval(() => {
-                    if (startTime !== null) {
-                        updateWeekView();
-                    }
-                }, 5000);
+                weekViewRefreshInterval = setInterval(refreshWeekViewIfIdle, 30000);
             }
         }
 
@@ -5026,9 +5151,9 @@
             let projectNumberOptions = '';
             let taskOptions = '';
 
-            projectNameHistory.forEach(item => { projectNameOptions += `<option value="${item}">`; });
-            projectHistory.forEach(item => { projectNumberOptions += `<option value="${item}">`; });
-            taskHistory.forEach(item => { taskOptions += `<option value="${item}">`; });
+            projectNameHistory.forEach(item => { projectNameOptions += `<option value="${esc(item)}">`; });
+            projectHistory.forEach(item => { projectNumberOptions += `<option value="${esc(item)}">`; });
+            taskHistory.forEach(item => { taskOptions += `<option value="${esc(item)}">`; });
 
             const fieldLabels = {
                 'projectNameFilter': 'Project Name',
@@ -5070,47 +5195,6 @@
             `;
 
             document.body.insertAdjacentHTML('beforeend', dialogHTML);
-            // After dialog is added, wire input listener to filter project numbers and tasks
-            setTimeout(() => {
-                const projInput = document.getElementById('editProjectName');
-                const projNumberList = document.getElementById('editProjectNumberList');
-                const taskList = document.getElementById('editTaskList');
-
-                function updateEditLists() {
-                    const selectedProjectName = projInput.value.trim();
-                    let projects = [];
-                    let tasks = [];
-
-                    if (selectedProjectName && structuredHistory[selectedProjectName]) {
-                        const projSet = structuredHistory[selectedProjectName].projects;
-                        const taskSet = structuredHistory[selectedProjectName].tasks;
-                        projects = Array.from(projSet instanceof Set ? projSet : new Set(projSet)).sort();
-                        tasks = Array.from(taskSet instanceof Set ? taskSet : new Set(taskSet)).sort();
-                    } else {
-                        projects = Array.from(projectHistory).sort();
-                        tasks = Array.from(taskHistory).sort();
-                    }
-
-                    projNumberList.innerHTML = '';
-                    projects.forEach(p => projNumberList.insertAdjacentHTML('beforeend', `<option value="${p}">`));
-
-                    taskList.innerHTML = '';
-                    tasks.forEach(t => taskList.insertAdjacentHTML('beforeend', `<option value="${t}">`));
-                }
-
-                projInput.addEventListener('input', () => {
-                    document.getElementById('editProjectNumber').value = '';
-                    document.getElementById('editTask').value = '';
-                    updateEditLists();
-                });
-
-                // initialize lists based on current project name
-                updateEditLists();
-
-                // focus project name for convenience
-                if (projInput) projInput.focus();
-            }, 50);
-
             // After dialog is added, wire input listener to filter project numbers and tasks
             setTimeout(() => {
                 const projInput = document.getElementById('tableEditProjectName');
@@ -5258,11 +5342,12 @@
             const userInput = prompt(confirmMsg, '');
             
             if (userInput === 'Delete') {
+                pushUndo('entry');
                 timeEntries.splice(entryIndex, 1);
                 saveData();
                     updateSummary();
                     updateWeekView();
-                showAlert('Entry deleted successfully!', 'success');
+                showUndoAlert('Entry deleted.');
             } else if (userInput !== null) {
                 showAlert('Delete cancelled - you must type "Delete" exactly to confirm', 'error');
             }
@@ -5517,7 +5602,7 @@
             ];
 
             // Build datalist options from history
-            const projectNameOptions = Array.from(projectNameHistory).sort().map(item => `<option value="${item}">`).join('');
+            const projectNameOptions = Array.from(projectNameHistory).sort().map(item => `<option value="${esc(item)}">`).join('');
             
             // Build filtered project numbers and tasks based on current project name
             let projectNumbers = [];
@@ -6295,7 +6380,7 @@
                     <button id="mobile-edit-save" style="flex: 1; padding: 14px; background: var(--success-color); color: white; border: none; border-radius: 5px; font-size: 1em; font-weight: 600; cursor: pointer;">
                         💾 Save
                     </button>
-                    <button id="mobile-edit-cancel" style="flex: 1; padding: 14px; background: var(--button-secondary); color: white; border: none; border-radius: 5px; font-size: 1em; font-weight: 600; cursor: pointer;">
+                    <button id="mobile-edit-cancel" style="flex: 1; padding: 14px; background: #6c757d; color: white; border: none; border-radius: 5px; font-size: 1em; font-weight: 600; cursor: pointer;">
                         ✕ Cancel
                     </button>
                 </div>
@@ -6463,32 +6548,49 @@
         // Show alert
         function showAlert(message, type = 'info') {
             const alertContainer = document.getElementById('alertContainer');
+            if (!alertContainer) return;
             const alertDiv = document.createElement('div');
             alertDiv.className = `alert alert-${type}`;
             alertDiv.textContent = message;
-            
-            alertContainer.innerHTML = '';
+            // keep the idle reminder (it has its own dismiss button); replace other messages
+            alertContainer.querySelectorAll('.alert:not(.reminder-alert)').forEach(a => a.remove());
             alertContainer.appendChild(alertDiv);
-            
-            setTimeout(() => {
-                alertDiv.remove();
-            }, 5000);
+            setTimeout(() => { alertDiv.remove(); }, 5000);
         }
 
         // Save data to localStorage
         function saveData() {
             const { monday, friday } = getWeekDates();
-            const weekKey = `${monday.toISOString().split('T')[0]}`;
-            
+            const weekKey = localDateKey(monday);
             const data = {
                 weekStart: monday.toISOString(),
                 weekEnd: friday.toISOString(),
-                entries: timeEntries
+                entries: timeEntries,
+                updatedAt: new Date().toISOString(),
+                timestamp: new Date().toISOString()
             };
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-            
-            // Also save to all weeks history
+            // The "current week" slot must only ever hold the current week
+            // (saving a past week here made the current week look empty after a reload).
+            if (weekOffset === 0) localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
             saveToAllWeeks(weekKey, data);
+            afterLocalSave();
+        }
+        // Background work after a synchronous local save: encrypted copy, sync metadata, debounced OneDrive sync.
+        function afterLocalSave() {
+            (async () => {
+                try { await saveDataSecurely(); } catch (e) { console.error(e); }
+                try { await updateSyncMetadataOnChange(); } catch (e) { console.error(e); }
+                scheduleAutoSync();
+            })();
+        }
+        let autoSyncTimer = null;
+        function scheduleAutoSync() {
+            if (!(autoSyncEnabled && oneDriveAccount && isOnline)) return;
+            clearTimeout(autoSyncTimer);
+            autoSyncTimer = setTimeout(async () => {
+                try { await syncToOneDriveEnhanced({ silent: true }); }
+                catch (e) { console.log('Auto-sync skipped:', e.message); }
+            }, 1500);
         }
 
         // Save current week to all weeks history
@@ -6526,38 +6628,18 @@
         // Load data from localStorage
         function loadData() {
             const { monday } = getWeekDates();
-            const weekKey = monday.toISOString().split('T')[0];
-            
-            // If viewing current week (weekOffset = 0), load from STORAGE_KEY
-            if (weekOffset === 0) {
-                const saved = localStorage.getItem(STORAGE_KEY);
-                if (saved) {
-                    try {
-                        const data = JSON.parse(saved);
-                        const savedMonday = new Date(data.weekStart);
-                        
-                        // Only load if same week
-                        if (savedMonday.toDateString() === monday.toDateString()) {
-                            timeEntries = data.entries || [];
-                        } else {
-                            timeEntries = [];
-                        }
-                    } catch (e) {
-                        console.error('Error loading data:', e);
-                        timeEntries = [];
-                    }
-                } else {
-                    timeEntries = [];
-                }
-            } else {
-                // Load from historical weeks
-                const allWeeks = getAllWeeks();
-                if (allWeeks[weekKey]) {
-                    timeEntries = allWeeks[weekKey].entries || [];
-                } else {
-                    timeEntries = [];
-                }
+            const weekKey = localDateKey(monday);
+            let entries = null;
+            const allWeeks = getAllWeeks();
+            if (allWeeks[weekKey] && Array.isArray(allWeeks[weekKey].entries)) {
+                entries = allWeeks[weekKey].entries;
+            } else if (weekOffset === 0) {
+                try {
+                    const d = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+                    if (d && d.weekStart && localDateKey(mondayOfDate(new Date(d.weekStart))) === weekKey) entries = d.entries;
+                } catch (e) { console.error('Error loading data:', e); }
             }
+            timeEntries = normalizeEntries(entries || []);
         }
 
         // Load history from localStorage
@@ -6719,12 +6801,11 @@
             });
             
             console.log('History populated from all weeks - Total projects:', projectNameHistory.size, 'Total tasks:', taskHistory.size, 'Total comments:', commentHistory.size);
-            saveHistory();
+            saveHistory(false);
         }
 
         // Save history to localStorage
-        function saveHistory() {
-            // Convert Sets to Arrays for structured history
+        function saveHistory(touch = true) {
             const structuredForStorage = {};
             Object.keys(structuredHistory).forEach(projName => {
                 structuredForStorage[projName] = {
@@ -6733,13 +6814,17 @@
                     comments: Array.from(structuredHistory[projName].comments)
                 };
             });
-
+            let updatedAt = new Date().toISOString();
+            if (!touch) {
+                try { updatedAt = (JSON.parse(localStorage.getItem(HISTORY_KEY) || '{}').updatedAt) || null; } catch (e) { updatedAt = null; }
+            }
             const data = {
                 projectNames: Array.from(projectNameHistory),
                 projects: Array.from(projectHistory),
                 tasks: Array.from(taskHistory),
                 comments: Array.from(commentHistory),
-                structured: structuredForStorage
+                structured: structuredForStorage,
+                updatedAt: updatedAt
             };
             localStorage.setItem(HISTORY_KEY, JSON.stringify(data));
         }
@@ -7126,7 +7211,6 @@
             });
 
             // Handle when user finishes entering comment (blur or Enter key)
-            let lastCommentValue = '';
             commentInput.addEventListener('blur', function() {
                 const currentValue = commentInput.value.trim();
                 if (currentValue && currentValue !== lastCommentValue) {
@@ -7227,6 +7311,9 @@
         function handleCommentChange(newComment) {
             // Only act if timer is running
             if (!startTime) return;
+            if (timerOwnerDeviceId && timerOwnerDeviceId !== instanceId) return;
+            if ((newComment || '').trim() === (lastCommentValue || '').trim()) return;
+            ensureCurrentWeekLoaded();
             
             const projectNameFilter = document.getElementById('projectNameFilter').value.trim();
             const project = document.getElementById('projectName').value.trim();
@@ -7302,15 +7389,32 @@
                 showAlert('Entry saved and timer restarted', 'success');
             }
             
+            lastCommentValue = (newComment || '').trim();
             updateWeekView();
         }
 
         // Import from Excel
+
+        function isSummaryRow(row) {
+            const task = String(row['Task'] == null ? '' : row['Task']).trim();
+            const name = String(row['Project Name'] == null ? '' : row['Project Name']).trim();
+            const num = String(row['Project Number'] == null ? '' : row['Project Number']).trim();
+            // Only the exported subtotal / grand-total rows (a real task called "Total station survey" must import)
+            return task === 'Grand Total' || (!name && !num && /\sSubtotal$/.test(task));
+        }
+        function requireXlsx() {
+            if (typeof XLSX === 'undefined') {
+                showAlert('Excel library is not loaded (are you offline on first run?). Reconnect once and reload.', 'error');
+                return false;
+            }
+            return true;
+        }
         function importFromExcel(event) {
             const file = event.target.files[0];
             if (!file) {
                 return;
             }
+            if (!requireXlsx()) { event.target.value = ''; return; }
 
             const reader = new FileReader();
             reader.onload = function(e) {
@@ -7358,15 +7462,15 @@
                     // Process each row
                     jsonData.forEach(row => {
                         // Skip subtotal and total rows
-                        const task = row['Task'] || '';
-                        if (task.includes('Subtotal') || task.includes('Total')) {
+                        if (isSummaryRow(row)) {
                             skippedCount++;
                             return;
                         }
+                        const task = String(row['Task'] == null ? '' : row['Task']).trim();
 
                         // Skip rows without required data
-                        const projectName = row['Project Name'] || '';
-                        const projectNumber = row['Project Number'] || '';
+                        const projectName = String(row['Project Name'] == null ? '' : row['Project Name']).trim();
+                        const projectNumber = String(row['Project Number'] == null ? '' : row['Project Number']).trim();
                         
                         if (!projectName || !projectNumber || !task) {
                             skippedCount++;
@@ -7442,8 +7546,10 @@
                     });
 
                     // Save and update UI
+                    timeEntries = normalizeEntries(timeEntries);
                     saveData();
                     updateSummary();
+                    updateWeekView();
                     
                     const mode = mergeChoice ? 'merged with' : 'replaced';
                     showAlert(
@@ -7476,7 +7582,7 @@
                     `This file contains ${workbook.SheetNames.length} week(s) of data.\n\n` +
                     'Click OK to MERGE with existing historical data.\n' +
                     'Click Cancel to REPLACE all historical data.\n\n' +
-                    'Note: Current week data will be preserved unless it matches an imported week.'
+                    'Note: a week that exists in the file replaces the same week in the app.'
                 );
 
                 let allWeeks = mergeChoice ? getAllWeeks() : {};
@@ -7486,14 +7592,19 @@
                 // Process each sheet
                 workbook.SheetNames.forEach(sheetName => {
                     // Extract week date from sheet name (format: "Week MM-DD-YYYY")
-                    const dateMatch = sheetName.match(/Week (\d{2})-(\d{2})-(\d{4})/);
-                    if (!dateMatch) {
+                    // accepts "Week MM-DD-YYYY" and "Week YYYY-MM-DD" (the all-weeks export writes the latter)
+                    let y, mo, d;
+                    let dm = sheetName.match(/Week (\d{4})-(\d{2})-(\d{2})/);
+                    if (dm) { y = +dm[1]; mo = +dm[2]; d = +dm[3]; }
+                    else {
+                        dm = sheetName.match(/Week (\d{2})-(\d{2})-(\d{4})/);
+                        if (dm) { mo = +dm[1]; d = +dm[2]; y = +dm[3]; }
+                    }
+                    if (!dm) {
                         totalSkipped++;
                         return;
                     }
-
-                    const [_, month, day, year] = dateMatch;
-                    const weekStart = new Date(`${year}-${month}-${day}`);
+                    const weekStart = mondayOfDate(new Date(y, mo - 1, d));
                     
                     // Calculate week end (Friday)
                     const weekEnd = new Date(weekStart);
@@ -7511,13 +7622,13 @@
                     // Process entries for this week
                     const weekEntries = [];
                     jsonData.forEach(row => {
-                        const task = row['Task'] || '';
-                        if (task.includes('Subtotal') || task.includes('Total')) {
+                        if (isSummaryRow(row)) {
                             return;
                         }
+                        const task = String(row['Task'] == null ? '' : row['Task']).trim();
 
-                        const projectName = row['Project Name'] || '';
-                        const projectNumber = row['Project Number'] || '';
+                        const projectName = String(row['Project Name'] == null ? '' : row['Project Name']).trim();
+                        const projectNumber = String(row['Project Number'] == null ? '' : row['Project Number']).trim();
                         
                         if (!projectName || !projectNumber || !task) {
                             return;
@@ -7544,11 +7655,12 @@
                     });
 
                     if (weekEntries.length > 0) {
-                        const weekKey = weekStart.toISOString().split('T')[0];
+                        const weekKey = localDateKey(weekStart);
                         allWeeks[weekKey] = {
                             weekStart: weekStart.toISOString(),
                             weekEnd: weekEnd.toISOString(),
-                            entries: weekEntries
+                            entries: normalizeEntries(weekEntries),
+                            updatedAt: new Date().toISOString()
                         };
                         totalImported++;
                     }
@@ -7557,15 +7669,11 @@
                 // Save all weeks to localStorage
                 localStorage.setItem(ALL_WEEKS_KEY, JSON.stringify(allWeeks));
 
-                // Check if current week was imported and update timeEntries
-                const { monday } = getWeekDates();
-                const currentWeekKey = monday.toISOString().split('T')[0];
-                if (allWeeks[currentWeekKey]) {
-                    timeEntries = allWeeks[currentWeekKey].entries || [];
-                    saveData();
-                    updateSummary();
-                }
-
+                // reload whichever week is on screen from the freshly imported data
+                loadData();
+                updateSummary();
+                updateWeekView();
+                afterLocalSave();
                 const mode = mergeChoice ? 'merged with' : 'replaced';
                 showAlert(
                     `Import successful! ${totalImported} week(s) ${mode} historical data. ${totalSkipped} sheet(s) skipped.`,
@@ -7746,6 +7854,7 @@
 
         // Export to Excel
         function exportToExcel() {
+            if (!requireXlsx()) return;
             if (timeEntries.length === 0) {
                 showAlert('No data to export!', 'error');
                 return;
@@ -7794,6 +7903,7 @@
                         row[dayLabel] = timeStr;
                         row[`${dayLabel} Comment`] = entry[`day${i}_comment`] || '';
                         row[`${dayLabel} Clock Time`] = entry[`day${i}_clocktime`] || '';
+                        row[`${dayLabel} Clock Time`] = entry[`day${i}_clocktime`] || '';
                     }
                     
                     // Add total column
@@ -7818,6 +7928,7 @@
                     const dayLabel = i === 1 ? 'Mon' : i === 2 ? 'Tue' : i === 3 ? 'Wed' : i === 4 ? 'Thu' : 'Fri';
                     subtotalRow[dayLabel] = formatSecondsToHHMMSS(projectDayTotals[i - 1]);
                     subtotalRow[`${dayLabel} Comment`] = '';
+                    subtotalRow[`${dayLabel} Clock Time`] = '';
                     projectTotalSeconds += projectDayTotals[i - 1];
                 }
                 subtotalRow['Total'] = formatSecondsToHHMMSS(projectTotalSeconds);
@@ -7837,6 +7948,7 @@
                 const dayLabel = i === 1 ? 'Mon' : i === 2 ? 'Tue' : i === 3 ? 'Wed' : i === 4 ? 'Thu' : 'Fri';
                 grandTotalRow[dayLabel] = formatSecondsToHHMMSS(dayTotals[i - 1]);
                 grandTotalRow[`${dayLabel} Comment`] = '';
+                grandTotalRow[`${dayLabel} Clock Time`] = '';
                 grandTotalSeconds += dayTotals[i - 1];
             }
             grandTotalRow['Total'] = formatSecondsToHHMMSS(grandTotalSeconds);
@@ -7848,24 +7960,9 @@
             const ws = XLSX.utils.json_to_sheet(excelData);
 
             // Set column widths
-            ws['!cols'] = [
-                { wch: 20 },  // Project Name
-                { wch: 20 },  // Project Number
-                { wch: 25 },  // Task
-                { wch: 12 },  // Mon time
-                { wch: 35 },  // Mon comment
-                { wch: 12 },  // Tue time
-                { wch: 35 },  // Tue comment
-                { wch: 12 },  // Wed time
-                { wch: 35 },  // Wed comment
-                { wch: 12 },  // Thu time
-                { wch: 35 },  // Thu comment
-                { wch: 12 },  // Fri time
-                { wch: 35 },  // Fri comment
-                { wch: 12 }   // Total
-            ];
+            ws['!cols'] = [{ wch: 20 }, { wch: 20 }, { wch: 25 }].concat([1, 2, 3, 4, 5].reduce((a) => a.concat([{ wch: 12 }, { wch: 35 }, { wch: 20 }]), [])).concat([{ wch: 12 }]);
 
-            XLSX.utils.book_append_sheet(wb, ws, 'Timecard');
+            XLSX.utils.book_append_sheet(wb, ws, `Week ${localDateKey(monday)}`);
             
             const filename = `timecard_${formatDate(monday)}_${formatDate(friday)}.xlsx`;
             XLSX.writeFile(wb, filename);
@@ -7925,7 +8022,7 @@
             // Build project names dropdown
             let projectOptionsHTML = '<option value="">-- Select a Project Name --</option>';
             Array.from(projectNameHistory).sort().forEach(projName => {
-                projectOptionsHTML += `<option value="${projName}">${projName}</option>`;
+                projectOptionsHTML += `<option value="${esc(projName)}">${esc(projName)}</option>`;
             });
             
             const dialogHTML = `
@@ -8025,7 +8122,7 @@
             } else {
                 Array.from(projectNumbers).sort().forEach((item, index) => {
                     projNumList.innerHTML += `<div style="display: flex; gap: 10px; margin-bottom: 8px; align-items: center;">
-                        <input type="text" value="${item}" class="projNum-input" style="flex: 1; padding: 8px; border: 1px solid #ddd; border-radius: 4px;">
+                        <input type="text" value="${esc(item)}" class="projNum-input" style="flex: 1; padding: 8px; border: 1px solid #ddd; border-radius: 4px;">
                         <button onclick="this.parentElement.remove(); updateCounts();" style="padding: 6px 12px; background: #dc3545; color: white; border: none; border-radius: 4px; cursor: pointer;">🗑️</button>
                     </div>`;
                 });
@@ -8042,7 +8139,7 @@
             } else {
                 Array.from(tasks).sort().forEach((item, index) => {
                     tasksList.innerHTML += `<div style="display: flex; gap: 10px; margin-bottom: 8px; align-items: center;">
-                        <input type="text" value="${item}" class="task-input" style="flex: 1; padding: 8px; border: 1px solid #ddd; border-radius: 4px;">
+                        <input type="text" value="${esc(item)}" class="task-input" style="flex: 1; padding: 8px; border: 1px solid #ddd; border-radius: 4px;">
                         <button onclick="this.parentElement.remove(); updateCounts();" style="padding: 6px 12px; background: #dc3545; color: white; border: none; border-radius: 4px; cursor: pointer;">🗑️</button>
                     </div>`;
                 });
@@ -8059,7 +8156,7 @@
             } else {
                 Array.from(comments).sort().forEach((item, index) => {
                     commentsList.innerHTML += `<div style="display: flex; gap: 10px; margin-bottom: 8px; align-items: center;">
-                        <input type="text" value="${item}" class="comment-input" style="flex: 1; padding: 8px; border: 1px solid #ddd; border-radius: 4px;">
+                        <input type="text" value="${esc(item)}" class="comment-input" style="flex: 1; padding: 8px; border: 1px solid #ddd; border-radius: 4px;">
                         <button onclick="this.parentElement.remove(); updateCounts();" style="padding: 6px 12px; background: #dc3545; color: white; border: none; border-radius: 4px; cursor: pointer;">🗑️</button>
                     </div>`;
                 });
@@ -8396,12 +8493,20 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
                 taskHistory.clear();
                 commentHistory.clear();
                 structuredHistory = {};
-                localStorage.removeItem(STORAGE_KEY);
-                localStorage.removeItem(HISTORY_KEY);
+                // everything, including the all-weeks store and the encrypted copy (they used to survive and come back)
+                [STORAGE_KEY, HISTORY_KEY, ALL_WEEKS_KEY, ENCRYPTED_DATA_KEY, LAST_TASK_KEY, TIMER_SESSION_KEY,
+                 OFFLINE_QUEUE_KEY, 'timecard_cloud_data', SYNC_METADATA_KEY].forEach(k => localStorage.removeItem(k));
+                offlineQueue = [];
+                lastActiveTask = null;
+                if (oneDriveAccount) {
+                    // otherwise the next sync would merge the cloud copy straight back in
+                    syncToOneDriveEnhanced({ overwrite: true, silent: true }).catch(e => console.log('Cloud clear skipped:', e.message));
+                }
                 updateDropdowns();
                 updateSummary();
                 resetTimer();
                 closeHistoryEditor();
+                updateWeekView();
                 showAlert('⚠️ All data has been permanently deleted!', 'error');
             } else {
                 showAlert('Deletion cancelled - incorrect confirmation text entered', 'info');
@@ -8462,7 +8567,9 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
         // Update week view calendar
         function updateWeekView() {
             const calendarGrid = document.getElementById('calendarGrid');
-            const currentDay = getCurrentWeekday();
+            const sh = document.getElementById('startHourSelect'), eh = document.getElementById('endHourSelect');
+            if (sh && eh && parseInt(eh.value) <= parseInt(sh.value)) eh.value = String(Math.min(23, parseInt(sh.value) + 1));
+            const currentDay = weekOffset === 0 ? getCurrentWeekday() : 0;
             const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
             const dayLabels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
 
@@ -8501,7 +8608,7 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
                 });
 
                 // If timer is running and this is the current day, handle it ONCE after all blocks are collected
-                if (startTime !== null) {
+                if (startTime !== null && weekOffset === 0) {
                     const todayIndex = getCurrentWeekday();
                     if (dayIndex === todayIndex) {
                         const runningProject = document.getElementById('projectNameFilter').value.trim() || (lastActiveTask && lastActiveTask.projectNameFilter) || 'Running Task';
@@ -8547,6 +8654,10 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
                 });
                 const dayTotal = formatSecondsToHHMMSS(dayTotalSeconds);
 
+                    // blocks outside the visible hours (or with end <= start) are not drawn - say so
+                    const vStart = parseInt((sh && sh.value) || 8) * 60, vEnd = parseInt((eh && eh.value) || 17) * 60;
+                    const hiddenCount = dayEntries.filter(b => { const a = parseTimeToMinutes(b.startTime), z = parseTimeToMinutes(b.endTime); return a < vStart || z > vEnd || a >= z; }).length;
+                    const hiddenNote = hiddenCount ? ` <span style="font-weight:normal;font-size:0.8em;" title="Use All Day to fit the visible hours to your data">(+${hiddenCount} outside visible hours)</span>` : '';
                 // Build day column
                 html += `
                     <div class="day-column">
@@ -8561,7 +8672,7 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
                                 ${generateTimeBlocks(dayEntries)}
                             </div>
                         </div>
-                        <div class="day-total">${dayTotal}</div>
+                        <div class="day-total">${dayTotal}${hiddenNote}</div>
                     </div>
                 `;
             }
@@ -8694,18 +8805,19 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
                 if (entry.running) {
                     html += `
                         <div class="time-block${runningClass}" 
-                             data-project="${entry.projectName}"
-                             data-task="${entry.task}"
+                             data-project="${esc(entry.projectName)}"
+                               data-projnum="${esc(entry.project)}"
+                             data-task="${esc(entry.task)}"
                              data-start="${entry.startTime}"
                              data-end="${entry.endTime}"
                              data-day="${entry.dayIndex}"
-                             data-comment="${(entry.comment || '').replace(/"/g, '&quot;')}"
+                             data-comment="${esc(entry.comment || '')}"
                              style="top: ${topPercent}%; height: ${heightPercent}%; left: ${leftPercent}%; width: ${widthPercent}%; background: ${colors[colorIndex]}; ${runningStyle} cursor: default; position: relative;"
-                             title="${entry.projectName} - ${entry.task}\nTimer running: ${entry.startTime} - ${entry.endTime}\n${entry.comment || 'No comment'}">
+                             title="${esc(entry.projectName)} - ${esc(entry.task)}\nTimer running: ${entry.startTime} - ${entry.endTime}\n${esc(entry.comment || 'No comment')}">
                             <div style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); font-size: 3em; animation: pulse 2s ease-in-out infinite; z-index: 10;">⏳</div>
                             <div class="time-block-content" style="position: relative; z-index: 5; opacity: 0.85;">
-                                <div class="time-block-project">${entry.projectName}</div>
-                                <div class="time-block-task">${entry.task} (running)</div>
+                                <div class="time-block-project">${esc(entry.projectName)}</div>
+                                <div class="time-block-task">${esc(entry.task)} (running)</div>
                                 <div class="time-block-duration">${entry.startTime} - ${entry.endTime}</div>
                             </div>
                         </div>
@@ -8714,23 +8826,24 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
                     html += `
                         <div class="time-block${runningClass}" 
                              draggable="true"
-                             data-project="${entry.projectName}"
-                             data-task="${entry.task}"
+                             data-project="${esc(entry.projectName)}"
+                               data-projnum="${esc(entry.project)}"
+                             data-task="${esc(entry.task)}"
                              data-start="${entry.startTime}"
                              data-end="${entry.endTime}"
                              data-day="${entry.dayIndex}"
-                             data-comment="${(entry.comment || '').replace(/"/g, '&quot;')}"
+                             data-comment="${esc(entry.comment || '')}"
                              style="top: ${topPercent}%; height: ${heightPercent}%; left: ${leftPercent}%; width: ${widthPercent}%; background: ${colors[colorIndex]}; ${runningStyle}"
-                             title="${entry.projectName} - ${entry.task}\n${entry.startTime} - ${entry.endTime}\n${entry.comment || 'No comment'}\nClick to edit, drag to move"
+                             title="${esc(entry.projectName)} - ${esc(entry.task)}\n${entry.startTime} - ${entry.endTime}\n${esc(entry.comment || 'No comment')}\nClick to edit, drag to move"
                              onmousedown="startDragTimeBlock(event, this)"
                              ontouchstart="startDragTimeBlock(event, this)"
                              ondragstart="return false;">
                             <div class="resize-handle top" onmousedown="startResize(event, this.parentElement, 'top')" ontouchstart="startResize(event, this.parentElement, 'top')"></div>
                             <button class="time-block-delete" onclick="deleteTimeBlock(event, this.parentElement)" title="Delete this entry">×</button>
-                            <button class="time-block-record" onclick="resumeEntryByKeys('${(entry.projectName||'').replace(/'/g, "\\'")}', '${(entry.task||'').replace(/'/g, "\\'")}', '${entry.startTime}', '${entry.endTime}', ${entry.dayIndex})" title="Resume this block">▶</button>
+                            <button class="time-block-record" onclick="resumeBlock(this.parentElement)"\\'")}', '${(entry.task||'').replace(/'/g, "\\'")}', '${entry.startTime}', '${entry.endTime}', ${entry.dayIndex})" title="Resume this block">▶</button>
                             <div class="time-block-content" onclick="editTimeBlock(event, this.parentElement)">
-                                <div class="time-block-project">${entry.projectName}</div>
-                                <div class="time-block-task">${entry.task}${entry.running ? ' (running)' : ''}</div>
+                                <div class="time-block-project">${esc(entry.projectName)}</div>
+                                <div class="time-block-task">${esc(entry.task)}${entry.running ? ' (running)' : ''}</div>
                                 <div class="time-block-duration">${entry.startTime} - ${entry.endTime}</div>
                             </div>
                             <div class="resize-handle bottom" onmousedown="startResize(event, this.parentElement, 'bottom')" ontouchstart="startResize(event, this.parentElement, 'bottom')"></div>
@@ -8744,8 +8857,23 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
 
         // Set all day work hours (8 AM - 5 PM)
         function setWorkHours() {
-            document.getElementById('startHourSelect').value = '8';
-            document.getElementById('endHourSelect').value = '17';
+            // "All Day": 8-5 by default, widened to include any logged block so nothing is hidden
+            let minM = 8 * 60, maxM = 17 * 60;
+            timeEntries.forEach(entry => {
+                for (let i = 1; i <= 5; i++) {
+                    splitRanges(entry[`day${i}_clocktime`]).forEach(r => {
+                        const p = r.split('-').map(x => x.trim());
+                        if (p.length === 2) {
+                            const a = parseTimeToMinutes(p[0]), b = parseTimeToMinutes(p[1]);
+                            if (a || b) { minM = Math.min(minM, a); maxM = Math.max(maxM, b); }
+                        }
+                    });
+                }
+            });
+            const startH = Math.min(18, Math.floor(minM / 60));
+            const endH = Math.min(23, Math.max(startH + 1, Math.ceil(maxM / 60), 17));
+            document.getElementById('startHourSelect').value = String(startH);
+            document.getElementById('endHourSelect').value = String(Math.max(endH, 8));
             updateWeekView();
         }
 
@@ -8860,8 +8988,12 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
                 // Ask for confirmation before saving
                 if (confirm(`Update time block?\n\n${projectName} - ${task}\n\nOld time: ${oldStartTime} - ${oldEndTime}\nNew time: ${newStartTime} - ${newEndTime}`)) {
                     // Update the entry in timeEntries
-                    updateTimeEntry(projectName, task, oldStartTime, oldEndTime, newStartTime, newEndTime);
-                    showAlert(`Time updated: ${oldStartTime} - ${oldEndTime} → ${newStartTime} - ${newEndTime}`, 'success');
+                    if (updateTimeEntry(projectName, task, oldStartTime, oldEndTime, newStartTime, newEndTime, parseInt(draggedBlock.dataset.day), draggedBlock.dataset.projnum)) {
+                        showAlert(`Time updated: ${oldStartTime} - ${oldEndTime} → ${newStartTime} - ${newEndTime}`, 'success');
+                    } else {
+                        showAlert('Could not update this block (entry not found).', 'error');
+                        updateWeekView();
+                    }
                 } else {
                     // Revert to original position
                     draggedBlock.style.top = dragStartTop + '%';
@@ -8890,45 +9022,25 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
         }
 
         // Update time entry with new times
-        function updateTimeEntry(projectName, task, oldStart, oldEnd, newStart, newEnd) {
-            const currentDay = getCurrentWeekday();
-
-            // Find the entry
-            const entry = timeEntries.find(e => 
-                e.projectNameFilter === projectName && e.task === task
-            );
-
-            if (!entry) return;
-
-            const clockTimeKey = `day${currentDay}_clocktime`;
-            const oldClockTime = entry[clockTimeKey] || '';
-
-            // Replace the old time range with new one
-            const oldRange = `${oldStart} - ${oldEnd}`;
-            const newRange = `${newStart} - ${newEnd}`;
-
-            if (oldClockTime.includes(oldRange)) {
-                entry[clockTimeKey] = oldClockTime.replace(oldRange, newRange);
-
-                // Recalculate total hours for the day
-                const clockRanges = entry[clockTimeKey].split(',').map(r => r.trim());
-                let totalSeconds = 0;
-
-                clockRanges.forEach(range => {
-                    const [start, end] = range.split('-').map(s => s.trim());
-                    if (start && end) {
-                        const startMin = parseTimeToMinutes(start);
-                        const endMin = parseTimeToMinutes(end);
-                        totalSeconds += (endMin - startMin) * 60;
-                    }
-                });
-
-                entry[`day${currentDay}_hr`] = formatSecondsToHHMMSS(totalSeconds);
-
-                saveData();
-                updateSummary();
-                updateWeekView();
-            }
+        function findBlockEntry(projectName, projectNumber, task) {
+            let e = null;
+            if (projectNumber) e = timeEntries.find(x => x.projectNameFilter === projectName && x.project === projectNumber && x.task === task);
+            return e || timeEntries.find(x => x.projectNameFilter === projectName && x.task === task) || null;
+        }
+        function updateTimeEntry(projectName, task, oldStart, oldEnd, newStart, newEnd, dayIndex, projectNumber) {
+            const entry = findBlockEntry(projectName, projectNumber, task);
+            if (!entry) return false;
+            const key = `day${dayIndex}_clocktime`;
+            const ranges = splitRanges(entry[key]);
+            const idx = ranges.indexOf(`${oldStart} - ${oldEnd}`);
+            if (idx < 0) return false;
+            ranges[idx] = `${newStart} - ${newEnd}`;
+            entry[key] = ranges.join(', ');
+            entry[`day${dayIndex}_hr`] = formatSecondsToHHMMSS(secondsFromRanges(ranges));
+            saveData();
+            updateSummary();
+            updateWeekView();
+            return true;
         }
 
         // Resize functionality for time blocks
@@ -9059,8 +9171,13 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
             // Ask for confirmation before saving
             if (confirm(`Update time block?\n\n${projectName} - ${task}\n\nOld time: ${oldStartTime} - ${oldEndTime}\nNew time: ${newStartTime} - ${newEndTime}`)) {
                 // Update the entry
-                updateTimeEntry(projectName, task, oldStartTime, oldEndTime, newStartTime, newEndTime);
-                showAlert(`Time resized: ${oldStartTime} - ${oldEndTime} → ${newStartTime} - ${newEndTime}`, 'success');
+                const resizedBlock = resizingBlock;
+                if (updateTimeEntry(projectName, task, oldStartTime, oldEndTime, newStartTime, newEndTime, parseInt(resizedBlock.dataset.day), resizedBlock.dataset.projnum)) {
+                    showAlert(`Time resized: ${oldStartTime} - ${oldEndTime} → ${newStartTime} - ${newEndTime}`, 'success');
+                } else {
+                    showAlert('Could not update this block (entry not found).', 'error');
+                    updateWeekView();
+                }
             } else {
                 // Revert to original size
                 resizingBlock.style.top = originalTop + '%';
@@ -9073,261 +9190,138 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
         }
 
         // Edit time block details
+        let editBlockCtx = null;
         function editTimeBlock(e, block) {
             e.stopPropagation();
-            
-            // Don't edit if we're dragging
             if (isBlockDragging) return;
-            
-            const projectName = block.dataset.project;
-            const task = block.dataset.task;
-            const startTime = block.dataset.start;
-            const endTime = block.dataset.end;
-            const dayIndex = parseInt(block.dataset.day);
-            const currentComment = block.dataset.comment.replace(/&quot;/g, '"');
-            
-            // Get current entry to find project number
-            const entry = timeEntries.find(e => 
-                e.projectNameFilter === projectName && e.task === task
-            );
-            const projectNumber = entry ? entry.project : '';
-            
-            // Build history datalists
-            let projectNameOptions = '';
-            let projectNumberOptions = '';
-            let taskOptions = '';
-            
-            projectNameHistory.forEach(item => {
-                projectNameOptions += `<option value="${item}">`;
-            });
-            
-            projectHistory.forEach(item => {
-                projectNumberOptions += `<option value="${item}">`;
-            });
-            
-            taskHistory.forEach(item => {
-                taskOptions += `<option value="${item}">`;
-            });
-            
-            // Create edit dialog
+            const ctx = {
+                projectName: block.dataset.project,
+                projectNumber: block.dataset.projnum || '',
+                task: block.dataset.task,
+                startTime: block.dataset.start,
+                endTime: block.dataset.end,
+                dayIndex: parseInt(block.dataset.day)
+            };
+            const entry = findBlockEntry(ctx.projectName, ctx.projectNumber, ctx.task);
+            if (entry) ctx.projectNumber = entry.project;
+            editBlockCtx = ctx;
+            const currentComment = block.dataset.comment || '';
+            let projectNameOptions = '', projectNumberOptions = '', taskOptions = '';
+            projectNameHistory.forEach(item => { projectNameOptions += `<option value="${esc(item)}">`; });
+            projectHistory.forEach(item => { projectNumberOptions += `<option value="${esc(item)}">`; });
+            taskHistory.forEach(item => { taskOptions += `<option value="${esc(item)}">`; });
+            const field = (id, label, value, list, ph) => `
+                <div style="margin-bottom: 15px;">
+                    <label style="display: block; font-weight: 600; margin-bottom: 5px; color: #555;">${label}</label>
+                    <input type="text" id="${id}" value="${esc(value)}" ${list ? `list="${id}List"` : ''} ${ph ? `placeholder="${ph}"` : ''} style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; background: #fff; color: #222;">
+                    ${list ? `<datalist id="${id}List">${list}</datalist>` : ''}
+                </div>`;
             const dialogHTML = `
-                <div style="position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.7); z-index: 9999; display: flex; align-items: center; justify-content: center;" id="editDialog" onclick="if(event.target.id === 'editDialog') this.remove();">
-                    <div style="background: white; border-radius: 8px; padding: 20px; max-width: 500px; width: 90%; box-shadow: 0 4px 20px rgba(0,0,0,0.3);" onclick="event.stopPropagation();">
+                <div style="position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.7); z-index: 9999; display: flex; align-items: center; justify-content: center; overflow-y: auto;" id="editDialog" onclick="if(event.target.id === 'editDialog') this.remove();">
+                    <div style="background: white; border-radius: 8px; padding: 20px; max-width: 500px; width: 90%; box-shadow: 0 4px 20px rgba(0,0,0,0.3); max-height: 95vh; overflow-y: auto;" onclick="event.stopPropagation();">
                         <h3 style="margin-top: 0; color: #333;">Edit Time Entry</h3>
-                        <div style="margin-bottom: 15px;">
-                            <label style="display: block; font-weight: 600; margin-bottom: 5px; color: #555;">Project Name:</label>
-                            <input type="text" id="editProjectName" value="${projectName}" list="editProjectNameList" style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px;">
-                            <datalist id="editProjectNameList">${projectNameOptions}</datalist>
-                        </div>
-                        <div style="margin-bottom: 15px;">
-                            <label style="display: block; font-weight: 600; margin-bottom: 5px; color: #555;">Project Number:</label>
-                            <input type="text" id="editProjectNumber" value="${projectNumber}" list="editProjectNumberList" style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px;">
-                            <datalist id="editProjectNumberList">${projectNumberOptions}</datalist>
-                        </div>
-                        <div style="margin-bottom: 15px;">
-                            <label style="display: block; font-weight: 600; margin-bottom: 5px; color: #555;">Task:</label>
-                            <input type="text" id="editTask" value="${task}" list="editTaskList" style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px;">
-                            <datalist id="editTaskList">${taskOptions}</datalist>
-                        </div>
-                        <div style="margin-bottom: 15px;">
-                            <label style="display: block; font-weight: 600; margin-bottom: 5px; color: #555;">Start Time:</label>
-                            <input type="text" id="editStartTime" value="${startTime}" placeholder="9:00 AM" style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px;">
-                        </div>
-                        <div style="margin-bottom: 15px;">
-                            <label style="display: block; font-weight: 600; margin-bottom: 5px; color: #555;">End Time:</label>
-                            <input type="text" id="editEndTime" value="${endTime}" placeholder="5:00 PM" style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px;">
-                        </div>
+                        ${field('editProjectName', 'Project Name:', ctx.projectName, projectNameOptions)}
+                        ${field('editProjectNumber', 'Project Number:', ctx.projectNumber, projectNumberOptions)}
+                        ${field('editTask', 'Task:', ctx.task, taskOptions)}
+                        ${field('editStartTime', 'Start Time:', ctx.startTime, '', '9:00 AM')}
+                        ${field('editEndTime', 'End Time:', ctx.endTime, '', '5:00 PM')}
                         <div style="margin-bottom: 20px;">
                             <label style="display: block; font-weight: 600; margin-bottom: 5px; color: #555;">Comment:</label>
-                            <textarea id="editComment" style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; min-height: 60px;">${currentComment}</textarea>
+                            <textarea id="editComment" style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; min-height: 60px; background: #fff; color: #222;">${esc(currentComment)}</textarea>
                         </div>
                         <div style="display: flex; gap: 10px; justify-content: flex-end;">
                             <button onclick="document.getElementById('editDialog').remove()" style="padding: 8px 16px; background: #6c757d; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 14px; font-weight: 600;">Cancel</button>
-                            <button onclick="saveTimeBlockEdit('${projectName}', '${task}', '${startTime}', '${endTime}', ${dayIndex}, '${projectNumber}')" style="padding: 8px 16px; background: #366092; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 14px; font-weight: 600;">Save</button>
+                            <button onclick="saveTimeBlockEdit()" style="padding: 8px 16px; background: #366092; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 14px; font-weight: 600;">Save</button>
                         </div>
                     </div>
-                </div>
-            `;
-            
+                </div>`;
             document.body.insertAdjacentHTML('beforeend', dialogHTML);
         }
 
         // Save edited time block
-        function saveTimeBlockEdit(oldProjectName, oldTask, oldStartTime, oldEndTime, dayIndex, oldProjectNumber) {
+        function saveTimeBlockEdit() {
+            const ctx = editBlockCtx;
+            if (!ctx) return;
             const newProjectName = document.getElementById('editProjectName').value.trim();
             const newProjectNumber = document.getElementById('editProjectNumber').value.trim();
             const newTask = document.getElementById('editTask').value.trim();
-            const newStartTime = document.getElementById('editStartTime').value.trim();
-            const newEndTime = document.getElementById('editEndTime').value.trim();
+            const startD = parseClockTime(document.getElementById('editStartTime').value.trim());
+            const endD = parseClockTime(document.getElementById('editEndTime').value.trim());
             const newComment = document.getElementById('editComment').value.trim();
-            
-            if (!newProjectName || !newProjectNumber || !newTask || !newStartTime || !newEndTime) {
-                showAlert('Please fill in all required fields', 'error');
-                return;
-            }
-            
-            // Find the entry
-            const entry = timeEntries.find(e => 
-                e.projectNameFilter === oldProjectName && e.task === oldTask
-            );
-            
-            if (!entry) {
-                showAlert('Entry not found', 'error');
-                return;
-            }
-            
-            const clockTimeKey = `day${dayIndex}_clocktime`;
-            const commentKey = `day${dayIndex}_comment`;
-            const oldClockTime = entry[clockTimeKey] || '';
-            
-            // Replace the old time range with new one
-            const oldRange = `${oldStartTime} - ${oldEndTime}`;
-            const newRange = `${newStartTime} - ${newEndTime}`;
-            
-            if (oldClockTime.includes(oldRange)) {
-                entry[clockTimeKey] = oldClockTime.replace(oldRange, newRange);
-                
-                // Update comment if changed
-                if (newComment !== entry[commentKey]) {
-                    entry[commentKey] = newComment;
+            if (!newProjectName || !newProjectNumber || !newTask) { showAlert('Please fill in all required fields', 'error'); return; }
+            if (!startD || !endD) { showAlert('Invalid time. Use a format like "9:00 AM" or "17:00".', 'error'); return; }
+            if (endD <= startD) { showAlert('End time must be after start time!', 'error'); return; }
+            const newStart = formatClockTime(startD), newEnd = formatClockTime(endD);
+            const oldEntry = findBlockEntry(ctx.projectName, ctx.projectNumber, ctx.task);
+            if (!oldEntry) { showAlert('Entry not found', 'error'); return; }
+            const day = ctx.dayIndex;
+            const clockKey = `day${day}_clocktime`, hrKey = `day${day}_hr`, cmKey = `day${day}_comment`;
+            const oldRanges = splitRanges(oldEntry[clockKey]);
+            const idx = oldRanges.indexOf(`${ctx.startTime} - ${ctx.endTime}`);
+            if (idx < 0) { showAlert('Time block not found', 'error'); return; }
+            pushUndo('edit');
+            const newRange = `${newStart} - ${newEnd}`;
+            const moved = newProjectName !== oldEntry.projectNameFilter || newProjectNumber !== oldEntry.project || newTask !== oldEntry.task;
+            if (!moved) {
+                oldRanges[idx] = newRange;
+                oldEntry[clockKey] = oldRanges.join(', ');
+                oldEntry[hrKey] = formatSecondsToHHMMSS(secondsFromRanges(oldRanges));
+                oldEntry[cmKey] = newComment;
+            } else {
+                oldRanges.splice(idx, 1);
+                oldEntry[clockKey] = oldRanges.join(', ');
+                oldEntry[hrKey] = formatSecondsToHHMMSS(secondsFromRanges(oldRanges));
+                const target = findOrCreateEntry(timeEntries, newProjectName, newProjectNumber, newTask);
+                const tr = splitRanges(target[clockKey]); tr.push(newRange);
+                target[clockKey] = tr.join(', ');
+                target[hrKey] = formatSecondsToHHMMSS(secondsFromRanges(tr));
+                if (newComment && !(target[cmKey] || '').split(';').map(c => c.trim()).includes(newComment)) {
+                    target[cmKey] = target[cmKey] ? `${target[cmKey]}; ${newComment}` : newComment;
                 }
-                
-                // Update project number if only it changed (not name or task)
-                if (newProjectNumber !== oldProjectNumber && newProjectName === oldProjectName && newTask === oldTask) {
-                    entry.project = newProjectNumber;
-                }
-                
-                // If project name, number, or task changed significantly, we need to update or create new entry
-                if (newProjectName !== oldProjectName || (newProjectNumber !== oldProjectNumber && newProjectName !== oldProjectName) || newTask !== oldTask) {
-                    // Remove old time from old entry
-                    entry[clockTimeKey] = entry[clockTimeKey].split(',').map(r => r.trim()).filter(r => r !== newRange).join(', ');
-                    
-                    // Find or create new entry
-                    let newEntry = timeEntries.find(e => 
-                        e.projectNameFilter === newProjectName && e.project === newProjectNumber && e.task === newTask
-                    );
-                    
-                    if (!newEntry) {
-                        newEntry = { 
-                            projectNameFilter: newProjectName, 
-                            project: newProjectNumber,
-                            task: newTask 
-                        };
-                        for (let i = 1; i <= 5; i++) {
-                            newEntry[`day${i}_hr`] = '00:00:00';
-                            newEntry[`day${i}_comment`] = '';
-                            newEntry[`day${i}_clocktime`] = '';
-                        }
-                        timeEntries.push(newEntry);
-                    }
-                    
-                    // Add time to new entry
-                    const newClockTime = newEntry[clockTimeKey] || '';
-                    newEntry[clockTimeKey] = newClockTime ? `${newClockTime}, ${newRange}` : newRange;
-                    if (newComment) {
-                        newEntry[commentKey] = newComment;
-                    }
-                }
-                
-                // Recalculate total hours for affected entries
-                [entry].forEach(e => {
-                    if (!e[clockTimeKey]) return;
-                    const clockRanges = e[clockTimeKey].split(',').map(r => r.trim()).filter(r => r);
-                    let totalSeconds = 0;
-                    
-                    clockRanges.forEach(range => {
-                        const [start, end] = range.split('-').map(s => s.trim());
-                        if (start && end) {
-                            const startMin = parseTimeToMinutes(start);
-                            const endMin = parseTimeToMinutes(end);
-                            totalSeconds += (endMin - startMin) * 60;
-                        }
-                    });
-                    
-                    e[`day${dayIndex}_hr`] = formatSecondsToHHMMSS(totalSeconds);
-                });
-                
-                saveData();
-                updateSummary();
-                updateWeekView();
-                document.getElementById('editDialog').remove();
-                showAlert('Time entry updated successfully', 'success');
+                const stillHasTime = [1, 2, 3, 4, 5].some(i => parseHHMMSSToSeconds(oldEntry[`day${i}_hr`]) > 0);
+                if (!stillHasTime) timeEntries.splice(timeEntries.indexOf(oldEntry), 1);
+                addToHistory(newProjectName, newProjectNumber, newTask, newComment);
             }
+            saveData();
+            updateSummary();
+            updateWeekView();
+            const dlg = document.getElementById('editDialog');
+            if (dlg) dlg.remove();
+            editBlockCtx = null;
+            showAlert('Time entry updated successfully', 'success');
         }
 
         // Delete time block
         function deleteTimeBlock(e, block) {
             e.stopPropagation();
-            
             const projectName = block.dataset.project;
+            const projectNumber = block.dataset.projnum || '';
             const task = block.dataset.task;
-            const startTime = block.dataset.start;
-            const endTime = block.dataset.end;
+            const startTimeStr = block.dataset.start;
+            const endTimeStr = block.dataset.end;
             const dayIndex = parseInt(block.dataset.day);
-            
-            const confirmMsg = `WARNING: This will permanently delete this time entry!\n\n${projectName} - ${task}\n${startTime} - ${endTime}\n\nType "Delete" to confirm:`;
-            const userInput = prompt(confirmMsg, '');
-            
+            const userInput = prompt(`WARNING: This will delete this time entry!\n\n${projectName} - ${task}\n${startTimeStr} - ${endTimeStr}\n\nType "Delete" to confirm:`, '');
             if (userInput !== 'Delete') {
-                if (userInput !== null) {
-                    showAlert('Delete cancelled - you must type "Delete" exactly to confirm', 'error');
-                }
+                if (userInput !== null) showAlert('Delete cancelled - you must type "Delete" exactly to confirm', 'error');
                 return;
             }
-            
-            // Find the entry
-            const entry = timeEntries.find(e => 
-                e.projectNameFilter === projectName && e.task === task
-            );
-            
-            if (!entry) {
-                showAlert('Entry not found', 'error');
-                return;
+            const entry = findBlockEntry(projectName, projectNumber, task);
+            if (!entry) { showAlert('Entry not found', 'error'); return; }
+            const clockKey = `day${dayIndex}_clocktime`;
+            const ranges = splitRanges(entry[clockKey]);
+            const idx = ranges.indexOf(`${startTimeStr} - ${endTimeStr}`);
+            if (idx < 0) { showAlert('Time block not found', 'error'); return; }
+            pushUndo('time block');
+            ranges.splice(idx, 1);
+            entry[clockKey] = ranges.join(', ');
+            entry[`day${dayIndex}_hr`] = formatSecondsToHHMMSS(secondsFromRanges(ranges));
+            if (![1, 2, 3, 4, 5].some(i => parseHHMMSSToSeconds(entry[`day${i}_hr`]) > 0)) {
+                timeEntries.splice(timeEntries.indexOf(entry), 1);
             }
-            
-            const clockTimeKey = `day${dayIndex}_clocktime`;
-            const oldClockTime = entry[clockTimeKey] || '';
-            
-            // Remove the time range
-            const rangeToRemove = `${startTime} - ${endTime}`;
-            const clockRanges = oldClockTime.split(',').map(r => r.trim());
-            const updatedRanges = clockRanges.filter(r => r !== rangeToRemove);
-            
-            entry[clockTimeKey] = updatedRanges.join(', ');
-            
-            // Recalculate total hours
-            let totalSeconds = 0;
-            updatedRanges.forEach(range => {
-                const [start, end] = range.split('-').map(s => s.trim());
-                if (start && end) {
-                    const startMin = parseTimeToMinutes(start);
-                    const endMin = parseTimeToMinutes(end);
-                    totalSeconds += (endMin - startMin) * 60;
-                }
-            });
-            
-            entry[`day${dayIndex}_hr`] = formatSecondsToHHMMSS(totalSeconds);
-            
-            // If no more time entries for this task, remove the entry
-            let hasAnyTime = false;
-            for (let i = 1; i <= 5; i++) {
-                if (entry[`day${i}_hr`] && entry[`day${i}_hr`] !== '00:00:00') {
-                    hasAnyTime = true;
-                    break;
-                }
-            }
-            
-            if (!hasAnyTime) {
-                const entryIndex = timeEntries.indexOf(entry);
-                if (entryIndex > -1) {
-                    timeEntries.splice(entryIndex, 1);
-                }
-            }
-            
             saveData();
             updateSummary();
             updateWeekView();
-            showAlert('Time entry deleted', 'success');
+            showUndoAlert('Time entry deleted.');
         }
 
         // Add new time entry by clicking on timeline
@@ -9585,39 +9579,25 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
          * Save data with encryption
          */
         async function saveDataSecurely() {
+            if (!encryptionKey) return;
             try {
                 const { monday, friday } = getWeekDates();
-                const weekKey = `${monday.toISOString().split('T')[0]}`;
-                
+                const weekKey = localDateKey(monday);
                 const data = {
                     weekStart: monday.toISOString(),
                     weekEnd: friday.toISOString(),
                     entries: timeEntries,
                     timestamp: new Date().toISOString()
                 };
-                
-                // Encrypt data
-                const encryptedData = await encryptData(data);
-                
-                // Store encrypted data
-                localStorage.setItem(ENCRYPTED_DATA_KEY, JSON.stringify(encryptedData));
-                
-                // Also save to regular storage for backward compatibility
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-                
-                // Save to all weeks history
-                saveToAllWeeks(weekKey, data);
-                
-                // If offline, add to queue
-                if (!isOnline) {
-                    await queueOfflineOperation('save', { weekKey, data });
+                if (weekOffset === 0) {
+                    const encryptedData = await encryptData(data);
+                    localStorage.setItem(ENCRYPTED_DATA_KEY, JSON.stringify(encryptedData));
                 }
-                
-                console.log('Data saved securely');
+                if (!isOnline) {
+                    await queueOfflineOperation('save', { weekKey });
+                }
             } catch (error) {
-                console.error('Error saving data securely:', error);
-                // Fallback to regular save
-                saveData();
+                console.error('Error saving encrypted copy:', error);
             }
         }
 
@@ -9626,40 +9606,20 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
          */
         async function loadDataSecurely() {
             try {
-                const { monday } = getWeekDates();
-                const weekKey = monday.toISOString().split('T')[0];
-                
-                // If viewing current week, try to load encrypted data first
-                if (weekOffset === 0) {
+                loadData();
+                // Fall back to the encrypted copy only if the plain copy is gone
+                if (weekOffset === 0 && timeEntries.length === 0) {
                     const encryptedDataStr = localStorage.getItem(ENCRYPTED_DATA_KEY);
-                    
                     if (encryptedDataStr) {
-                        const encryptedData = JSON.parse(encryptedDataStr);
-                        const data = await decryptData(encryptedData);
-                        const savedMonday = new Date(data.weekStart);
-                        
-                        // Only load if same week
-                        if (savedMonday.toDateString() === monday.toDateString()) {
-                            timeEntries = data.entries || [];
-                            console.log('Loaded encrypted data successfully');
-                            return;
+                        const data = await decryptData(JSON.parse(encryptedDataStr));
+                        if (data && data.weekStart && localDateKey(mondayOfDate(new Date(data.weekStart))) === localDateKey(getWeekDates().monday)) {
+                            timeEntries = normalizeEntries(data.entries || []);
+                            console.log('Recovered data from encrypted copy');
                         }
-                    }
-                    
-                    // Fallback to regular storage
-                    loadData();
-                } else {
-                    // Load from historical weeks
-                    const allWeeks = getAllWeeks();
-                    if (allWeeks[weekKey]) {
-                        timeEntries = allWeeks[weekKey].entries || [];
-                    } else {
-                        timeEntries = [];
                     }
                 }
             } catch (error) {
                 console.error('Error loading secure data:', error);
-                // Fallback to regular load
                 loadData();
             }
         }
@@ -9836,17 +9796,6 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
             }
         }
 
-        /**
-         * Override the original saveData function to use secure storage
-         */
-        const originalSaveData = saveData;
-        saveData = async function() {
-            if (encryptionKey) {
-                await saveDataSecurely();
-            } else {
-                originalSaveData();
-            }
-        };
 
         // ==================== END OFFLINE STORAGE & SYNC ====================
 
@@ -9872,6 +9821,15 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
          * Initialize Microsoft Authentication Library for OneDrive
          */
         function initializeMSAL() {
+            if (typeof msal === 'undefined') {
+                // offline on first run / CDN blocked: retry once connectivity returns instead of showing an error
+                console.warn('MSAL library not available yet');
+                if (!window._msalRetryHooked) {
+                    window._msalRetryHooked = true;
+                    window.addEventListener('online', () => { if (!msalInstance && typeof msal !== 'undefined') initializeMSAL(); });
+                }
+                return;
+            }
             const msalConfig = {
                 auth: {
                     clientId: 'daa9245c-cf13-41bc-ad1f-ece114571e14', // Replace with your Azure AD app client ID
@@ -9986,9 +9944,11 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
          * Toggle OneDrive sync connection
          */
         async function toggleOneDriveSync() {
+            if (!msalInstance && typeof msal !== 'undefined') initializeMSAL();
             if (!msalInstance) {
-                showAlert('OneDrive sync not configured. Please set up Azure AD app registration.', 'warning');
-                window.open('https://aka.ms/msal-js-config', '_blank');
+                showAlert(typeof msal === 'undefined'
+                    ? 'The Microsoft sign-in library could not be loaded (offline?). Reconnect and reload to use OneDrive sync.'
+                    : 'OneDrive sync could not be initialised. Check the app registration.', 'warning');
                 return;
             }
 
@@ -10162,28 +10122,30 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
         /**
          * Get access token for Microsoft Graph API
          */
-        async function getAccessToken() {
+        async function getAccessToken(interactive = false) {
             if (!msalInstance || !oneDriveAccount) {
                 throw new Error('Not connected to OneDrive');
             }
-
             const silentRequest = {
                 scopes: ['Files.ReadWrite.AppFolder'],
                 account: oneDriveAccount
             };
-
             try {
                 const response = await msalInstance.acquireTokenSilent(silentRequest);
                 return response.accessToken;
             } catch (error) {
-                // Silent token acquisition failed, try interactive
+                // Background callers (timers, auto-sync) must never open a popup or redirect the page away
+                // mid-timer; only an explicit user action (Connect / Sync Now) may do that.
+                if (!interactive) {
+                    if (syncStatus !== 'error') updateSyncUI('error');
+                    throw new Error('OneDrive sign-in expired - click Sync Now to sign in again');
+                }
                 if (isMobileDevice()) {
                     await msalInstance.acquireTokenRedirect(silentRequest);
                     throw new Error('Redirecting for authentication...');
-                } else {
-                    const response = await msalInstance.acquireTokenPopup(silentRequest);
-                    return response.accessToken;
                 }
+                const response = await msalInstance.acquireTokenPopup(silentRequest);
+                return response.accessToken;
             }
         }
 
@@ -10214,20 +10176,16 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
                 showAlert('Please connect to OneDrive first', 'warning');
                 return;
             }
-
             if (syncInProgress) {
                 showAlert('Sync already in progress', 'info');
                 return;
             }
-
             try {
                 syncInProgress = true;
                 syncStatus = 'syncing';
                 updateSyncUI();
-
-                // Sync from cloud first, then to cloud
-                await syncFromOneDriveEnhanced();
-
+                // pull + merge, then push the merged result (the old version only pulled)
+                await syncFromOneDriveEnhanced({ interactive: true, silent: true });
                 syncStatus = 'synced';
                 showAlert('Data synced successfully!', 'success');
             } catch (error) {
@@ -10289,6 +10247,7 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
          * Stop real-time timer synchronization
          */
         function stopRealtimeTimerSync() {
+            timerConflictWarned = false;
             if (realtimeSyncInterval) {
                 clearInterval(realtimeSyncInterval);
                 realtimeSyncInterval = null;
@@ -10300,73 +10259,23 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
          * Perform real-time timer sync (called every 5 seconds when timer is running)
          */
         async function realtimeTimerSync() {
-            if (!oneDriveAccount) {
-                console.log('⚠️ Real-time sync skipped: Not connected to OneDrive');
-                stopRealtimeTimerSync();
-                return;
-            }
-            
-            if (!startTime) {
-                console.log('⚠️ Real-time sync skipped: Timer not running');
-                return;
-            }
-
-            if (timerOwnerDeviceId && timerOwnerDeviceId !== instanceId) {
-                console.log('⚠️ Real-time sync skipped: Timer is owned by another device');
-                stopRealtimeTimerSync();
-                return;
-            }
-            
+            if (!oneDriveAccount) { stopRealtimeTimerSync(); return; }
+            if (!startTime) return;
+            if (timerOwnerDeviceId && timerOwnerDeviceId !== instanceId) { stopRealtimeTimerSync(); return; }
             try {
-                console.log('🔄 Syncing timer state to cloud...');
-                
-                // Upload our current timer state
-                await syncToOneDriveEnhanced();
-                console.log('✅ Timer state uploaded successfully');
-                
-                // Check for updates from other devices
-                const token = await getAccessToken();
-                const downloadUrl = `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${ONEDRIVE_DATA_FILE}:/content`;
-                
-                const response = await fetch(downloadUrl, {
-                    headers: {
-                        'Authorization': `Bearer ${token}`
+                await syncToOneDriveEnhanced({ silent: true });
+                // the pre-upload cloud copy tells us if another device started a newer timer
+                const remote = lastCloudSnapshot && lastCloudSnapshot.timerState;
+                if (remote && remote.deviceId && remote.deviceId !== instanceId && remote.isRunning) {
+                    const age = Date.now() - new Date(remote.lastUpdate || 0).getTime();
+                    if (age < 300000 && new Date(remote.startTime) > new Date(startTime) && !timerConflictWarned) {
+                        timerConflictWarned = true;     // warn once, not every 5 seconds
+                        showAlert(`⚠️ Timer conflict: another device started a newer timer for ${remote.projectNameFilter || 'Unknown Project'}`, 'warning');
                     }
-                });
-                
-                if (response.ok) {
-                    const cloudData = await response.json();
-                    
-                    // Check if there's a different timer running on another device
-                    if (cloudData.timerState && cloudData.timerState.deviceId !== instanceId) {
-                        const remoteUpdateTime = new Date(cloudData.timerState.lastUpdate);
-                        const timeSinceUpdate = Date.now() - remoteUpdateTime.getTime();
-                        
-                        console.log(`📱 Remote device timer detected (${cloudData.timerState.deviceId.substring(0,15)}...), updated ${Math.floor(timeSinceUpdate/1000)}s ago`);
-                        
-                        // If remote timer is recent and different from ours, it might have been started later
-                        if (timeSinceUpdate < 300000 && cloudData.timerState.isRunning) {
-                            const remoteStartTime = new Date(cloudData.timerState.startTime);
-                            const localStartTime = new Date(startTime);
-                            
-                            console.log(`Remote timer: ${remoteStartTime.toISOString()}, Local timer: ${localStartTime.toISOString()}`);
-                            
-                            // If remote timer started after ours, show a warning
-                            if (remoteStartTime > localStartTime) {
-                                console.warn('⚠️ Another device started a timer more recently');
-                                showAlert(`⚠️ Timer conflict: Another device started a newer timer for ${cloudData.timerState.projectNameFilter || 'Unknown Project'}`, 'warning');
-                            }
-                        }
-                    }
-                } else {
-                    console.warn(`⚠️ Failed to check remote timer: ${response.status} ${response.statusText}`);
                 }
             } catch (error) {
-                console.error('❌ Real-time sync error:', error.message || error);
-                // Show alert on errors to help debug
-                if (error.message && error.message.includes('Not connected')) {
-                    stopRealtimeTimerSync();
-                }
+                console.error('Real-time sync error:', error.message || error);
+                if (error.message && error.message.includes('Not connected')) stopRealtimeTimerSync();
             }
         }
 
@@ -10506,99 +10415,40 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
          * Intelligent merge with conflict detection
          */
         async function intelligentMergeV2(localData, cloudData) {
-            console.log('🔄 Performing intelligent merge with conflict detection...');
-
-            const merged = {
-                currentWeek: localData.currentWeek,
-                allWeeks: {},
-                history: {},
-                lastTask: localData.lastTask,
-                timerState: localData.timerState,
-                timestamp: new Date().toISOString()
-            };
-
-            // Merge current week - keep the one with newer timestamp
-            if (localData.currentWeek && cloudData.currentWeek) {
-                try {
-                    const localWeek = JSON.parse(localData.currentWeek);
-                    const cloudWeek = JSON.parse(cloudData.currentWeek);
-                    const localTime = localWeek.timestamp ? new Date(localWeek.timestamp) : new Date(0);
-                    const cloudTime = cloudWeek.timestamp ? new Date(cloudWeek.timestamp) : new Date(0);
-
-                    if (cloudTime > localTime) {
-                        console.log('📥 Cloud has newer current week, using cloud version');
-                        merged.currentWeek = cloudData.currentWeek;
-                    } else {
-                        console.log('📤 Local has newer current week, keeping local version');
-                    }
-                } catch (e) {
-                    console.error('Error comparing current week:', e);
+            const parse = (v, d) => { try { return v ? (typeof v === 'string' ? JSON.parse(v) : v) : d; } catch (e) { return d; } };
+            const merged = { currentWeek: localData.currentWeek, allWeeks: {}, history: {}, lastTask: localData.lastTask || cloudData.lastTask,
+                             timerState: localData.timerState, timestamp: new Date().toISOString() };
+            // all weeks: union of weeks; for a week in both, newest updatedAt wins (legacy data without one is unioned)
+            // (the old code called JSON.parse on already-parsed objects, threw, and always kept the local copy)
+            const la = parse(localData.allWeeks, {}), ca = parse(cloudData.allWeeks, {});
+            Object.keys(la).forEach(k => { merged.allWeeks[k] = la[k]; });
+            Object.keys(ca).forEach(k => { merged.allWeeks[k] = mergeWeekObjects(merged.allWeeks[k], ca[k]); });
+            Object.keys(merged.allWeeks).forEach(k => {
+                if (merged.allWeeks[k]) merged.allWeeks[k] = Object.assign({}, merged.allWeeks[k], { entries: normalizeEntries(merged.allWeeks[k].entries) });
+            });
+            // history: newest updatedAt wins; otherwise union (the old shallow spread dropped cloud-only items)
+            const lh = parse(localData.history, null), ch = parse(cloudData.history, null);
+            if (lh && ch) {
+                const tl = Date.parse(lh.updatedAt || '') || 0, tc = Date.parse(ch.updatedAt || '') || 0;
+                if (tl && tc && tl !== tc) merged.history = tl > tc ? lh : ch;
+                else {
+                    const u = (a, b) => Array.from(new Set([].concat(a || [], b || [])));
+                    const st = {};
+                    new Set([].concat(Object.keys(lh.structured || {}), Object.keys(ch.structured || {}))).forEach(p => {
+                        const x = (lh.structured || {})[p] || {}, y = (ch.structured || {})[p] || {};
+                        st[p] = { projects: u(x.projects, y.projects), tasks: u(x.tasks, y.tasks), comments: u(x.comments, y.comments) };
+                    });
+                    merged.history = { projectNames: u(lh.projectNames, ch.projectNames), projects: u(lh.projects, ch.projects),
+                                       tasks: u(lh.tasks, ch.tasks), comments: u(lh.comments, ch.comments), structured: st,
+                                       updatedAt: new Date(Math.max(tl, tc) || Date.now()).toISOString() };
                 }
-            }
-
-            // Merge all weeks - union of both (combine all weeks)
+            } else merged.history = lh || ch || {};
+            // current-week slot: keep whichever refers to the later week
             try {
-                const localAllWeeks = localData.allWeeks ? JSON.parse(localData.allWeeks) : {};
-                const cloudAllWeeks = cloudData.allWeeks ? JSON.parse(cloudData.allWeeks) : {};
-
-                // Merge all weeks, keeping entries from both
-                for (const week in localAllWeeks) {
-                    merged.allWeeks[week] = localAllWeeks[week];
-                }
-                for (const week in cloudAllWeeks) {
-                    if (!merged.allWeeks[week]) {
-                        merged.allWeeks[week] = cloudAllWeeks[week];
-                    } else {
-                        // If week exists in both, try to intelligently merge entries
-                        try {
-                            const localEntries = JSON.parse(localAllWeeks[week] || '{}').entries || [];
-                            const cloudEntries = JSON.parse(cloudAllWeeks[week] || '{}').entries || [];
-                            
-                            // Create a map of entries by timestamp to avoid duplicates
-                            const entryMap = new Map();
-                            localEntries.forEach(e => {
-                                const key = `${e.date}-${e.project}-${e.task}`;
-                                entryMap.set(key, e);
-                            });
-                            cloudEntries.forEach(e => {
-                                const key = `${e.date}-${e.project}-${e.task}`;
-                                if (!entryMap.has(key)) {
-                                    entryMap.set(key, e);
-                                }
-                            });
-
-                            const mergedEntries = Array.from(entryMap.values());
-                            const weekData = JSON.parse(localAllWeeks[week] || '{}');
-                            weekData.entries = mergedEntries;
-                            merged.allWeeks[week] = JSON.stringify(weekData);
-                        } catch (e) {
-                            console.log('Using local week version due to merge error:', e);
-                        }
-                    }
-                }
-
-                const localWeekCount = Object.keys(localAllWeeks).length;
-                const cloudWeekCount = Object.keys(cloudAllWeeks).length;
-                const finalWeekCount = Object.keys(merged.allWeeks).length;
-                console.log(`📊 Merged weeks: Local(${localWeekCount}) + Cloud(${cloudWeekCount}) = Total(${finalWeekCount})`);
-            } catch (e) {
-                console.error('Error merging all weeks:', e);
-                merged.allWeeks = localData.allWeeks;
-            }
-
-            // Merge history - union of both
-            try {
-                const localHistory = localData.history ? JSON.parse(localData.history) : {};
-                const cloudHistory = cloudData.history ? JSON.parse(cloudData.history) : {};
-
-                // Combine histories
-                merged.history = { ...cloudHistory, ...localHistory };
-                console.log(`📚 Merged history items: ${Object.keys(merged.history).length} total`);
-            } catch (e) {
-                console.error('Error merging history:', e);
-                merged.history = localData.history;
-            }
-
+                const lw = parse(localData.currentWeek, null), cw = parse(cloudData.currentWeek, null);
+                if (lw && cw && new Date(cw.weekStart) > new Date(lw.weekStart)) merged.currentWeek = cloudData.currentWeek;
+                else if (!lw && cw) merged.currentWeek = cloudData.currentWeek;
+            } catch (e) { /* keep local */ }
             return merged;
         }
 
@@ -10606,144 +10456,73 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
          * Apply merged/cloud data to local storage and refresh UI state.
          */
         function applyCloudData(cloudData) {
-            if (!cloudData) {
-                return;
-            }
-
-            if (cloudData.currentWeek) {
-                localStorage.setItem(STORAGE_KEY, cloudData.currentWeek);
-            }
-
-            if (cloudData.allWeeks) {
-                const serializedAllWeeks = typeof cloudData.allWeeks === 'string'
-                    ? cloudData.allWeeks
-                    : JSON.stringify(cloudData.allWeeks);
-                localStorage.setItem(ALL_WEEKS_KEY, serializedAllWeeks);
-            }
-
-            if (cloudData.history) {
-                const serializedHistory = typeof cloudData.history === 'string'
-                    ? cloudData.history
-                    : JSON.stringify(cloudData.history);
-                localStorage.setItem(HISTORY_KEY, serializedHistory);
-            }
-
-            if (cloudData.lastTask) {
-                localStorage.setItem(LAST_TASK_KEY, cloudData.lastTask);
-            }
-
-            // Refresh in-memory/UI state after applying synchronized data.
-            loadData();
+            if (!cloudData) return false;
+            const ser = v => (typeof v === 'string' ? v : JSON.stringify(v));
+            const before = [localStorage.getItem(ALL_WEEKS_KEY), localStorage.getItem(HISTORY_KEY)].join('|');
+            if (cloudData.allWeeks) localStorage.setItem(ALL_WEEKS_KEY, ser(cloudData.allWeeks));
+            if (cloudData.history && (typeof cloudData.history === 'string' || Object.keys(cloudData.history).length)) localStorage.setItem(HISTORY_KEY, ser(cloudData.history));
+            if (cloudData.lastTask) localStorage.setItem(LAST_TASK_KEY, cloudData.lastTask);
+            const after = [localStorage.getItem(ALL_WEEKS_KEY), localStorage.getItem(HISTORY_KEY)].join('|');
+            if (before === after) return false;       // nothing changed - do not churn the UI
+            // the current-week slot only ever holds the current week
+            const cur = getAllWeeks()[localDateKey(mondayOfDate(new Date()))];
+            if (cur) localStorage.setItem(STORAGE_KEY, JSON.stringify(cur));
+            if (!isEditorOpen()) loadData();
             loadHistory();
             loadWeekDates();
             updateSummary();
-            updateWeekView();
-            loadLastTask();
-            updateDropdowns();
+            refreshWeekViewIfIdle();
+            updateDropdowns();                         // (form fields are deliberately not overwritten while typing)
+            return true;
         }
 
         /**
          * Enhanced sync from OneDrive with local-first approach
          */
-        async function syncFromOneDriveEnhanced() {
-            if (!oneDriveAccount) {
-                showAlert('Not connected to OneDrive', 'warning');
-                return;
-            }
-
-            try {
-                updateSyncUI('syncing');
-                
-                const token = await getAccessToken();
-                const downloadUrl = `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${ONEDRIVE_DATA_FILE}:/content`;
-                
-                const response = await fetch(downloadUrl, {
-                    headers: {
-                        'Authorization': `Bearer ${token}`
-                    }
-                });
-
-                if (response.status === 404) {
-                    console.log('No cloud data exists, uploading current local data...');
-                    await syncToOneDriveEnhanced();
-                    return;
-                }
-
-                if (!response.ok) {
-                    throw new Error(`Download failed: ${response.statusText}`);
-                }
-
-                const cloudData = await response.json();
-                const pending = await getPendingChanges();
-
-                console.log(`📊 Checking versions: Local=${pending.localVersion}, Cloud=${cloudData.timestamp}`);
-
-                // Get local data
-                const localData = {
-                    currentWeek: localStorage.getItem(STORAGE_KEY),
-                    allWeeks: localStorage.getItem(ALL_WEEKS_KEY),
-                    history: localStorage.getItem(HISTORY_KEY),
-                    lastTask: localStorage.getItem(LAST_TASK_KEY),
-                    timerState: null
-                };
-
-                // Perform intelligent merge
-                const merged = await intelligentMergeV2(localData, cloudData);
-
-                // Apply merged data to local storage
-                applyCloudData(merged);
-
-                // Store cloud copy for next comparison
-                localStorage.setItem('timecard_cloud_data', JSON.stringify(cloudData));
-
-                // Update metadata
-                const metadata = getSyncMetadata() || initializeSyncMetadata();
-                metadata.lastSyncTime = new Date().toISOString();
-                metadata.cloudVersion = generateVersion();
-                metadata.syncStatus = 'synced';
-                metadata.lastError = null;
-                saveSyncMetadata(metadata);
-
-                updateSyncUI('synced');
-                showAlert('Sync completed successfully! All data merged and synchronized.', 'success');
-                lastSyncTime = new Date();
-                saveSyncSettings();
-
-            } catch (error) {
-                console.error('Error syncing from OneDrive:', error);
-                const metadata = getSyncMetadata() || initializeSyncMetadata();
-                metadata.syncStatus = 'error';
-                metadata.lastError = error.message;
-                saveSyncMetadata(metadata);
-                updateSyncUI('error');
-                showAlert('Sync error: ' + error.message, 'danger');
-                throw error;
-            }
+        async function fetchCloudData(token) {
+            const url = `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${ONEDRIVE_DATA_FILE}:/content`;
+            const r = await fetch(url, { headers: { 'Authorization': `Bearer ${token}` } });
+            if (r.status === 404) return null;
+            if (!r.ok) throw new Error(`Download failed: ${r.status} ${r.statusText}`);
+            return await r.json();
+        }
+        function snapshotLocalForSync() {
+            return {
+                currentWeek: localStorage.getItem(STORAGE_KEY),
+                allWeeks: localStorage.getItem(ALL_WEEKS_KEY),
+                history: localStorage.getItem(HISTORY_KEY),
+                lastTask: localStorage.getItem(LAST_TASK_KEY),
+                timerState: null
+            };
+        }
+        // Pull the cloud copy, merge it into local data and push the merged result back.
+        async function syncFromOneDriveEnhanced(opts = {}) {
+            return syncToOneDriveEnhanced(Object.assign({ pullOnly: false }, opts));
         }
 
         /**
          * Enhanced sync to OneDrive with local-first approach
          */
-        async function syncToOneDriveEnhanced() {
-            if (!oneDriveAccount) {
-                throw new Error('Not connected to OneDrive');
-            }
-
+        let syncBusy = false, syncQueuedAgain = false, lastCloudSnapshot = null;
+        // opts: silent (no toast), interactive (may sign in), overwrite (push local as-is, skip merge)
+        async function syncToOneDriveEnhanced(opts = {}) {
+            if (!oneDriveAccount) throw new Error('Not connected to OneDrive');
+            if (syncBusy) { syncQueuedAgain = true; return; }
+            syncBusy = true;
             try {
-                updateSyncUI('syncing');
-                await updateSyncMetadataOnChange();
-                
-                const token = await getAccessToken();
-                const pending = await getPendingChanges();
-
-                // Only upload if we have local changes
-                if (!pending.hasLocalChanges && localStorage.getItem('timecard_cloud_data')) {
-                    console.log('✅ Data already in sync with cloud, skipping upload');
-                    updateSyncUI('synced');
-                    return;
+                if (!opts.silent) updateSyncUI('syncing');
+                const token = await getAccessToken(!!opts.interactive);
+                let cloud = null;
+                if (!opts.overwrite) {
+                    cloud = await fetchCloudData(token);
+                    if (cloud) {
+                        const merged = await intelligentMergeV2(snapshotLocalForSync(), cloud);
+                        applyCloudData(merged);
+                    }
                 }
-
-                // Prepare timer state for sync
+                lastCloudSnapshot = cloud;
+                await updateSyncMetadataOnChange();
+                // timer state: ours if we own a running timer, otherwise keep another device's live timer
                 let timerState = null;
                 if (startTime !== null && (!timerOwnerDeviceId || timerOwnerDeviceId === instanceId)) {
                     timerState = {
@@ -10756,9 +10535,9 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
                         deviceId: instanceId || 'unknown',
                         lastUpdate: new Date().toISOString()
                     };
+                } else if (cloud && cloud.timerState && cloud.timerState.deviceId && cloud.timerState.deviceId !== instanceId) {
+                    timerState = cloud.timerState;
                 }
-
-                // Prepare data to sync
                 const syncData = {
                     currentWeek: localStorage.getItem(STORAGE_KEY),
                     allWeeks: localStorage.getItem(ALL_WEEKS_KEY),
@@ -10768,59 +10547,41 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
                     timestamp: new Date().toISOString(),
                     metadata: {
                         fileVersion: '1.0',
-                        appVersion: '1.2.3',
+                        appVersion: '1.3.0',
                         cloudVersion: generateVersion(),
-                        syncedDevices: [
-                            {
-                                deviceId: instanceId || 'unknown',
-                                lastSync: new Date().toISOString()
-                            }
-                        ]
+                        syncedDevices: [{ deviceId: instanceId || 'unknown', lastSync: new Date().toISOString() }]
                     }
                 };
-
                 const uploadUrl = `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${ONEDRIVE_DATA_FILE}:/content`;
-                
                 const response = await fetch(uploadUrl, {
                     method: 'PUT',
-                    headers: {
-                        'Authorization': `Bearer ${token}`,
-                        'Content-Type': 'application/json'
-                    },
+                    headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
                     body: JSON.stringify(syncData)
                 });
-
-                if (!response.ok) {
-                    throw new Error(`Upload failed: ${response.statusText}`);
-                }
-
-                // Store copy of cloud data locally for comparison
+                if (!response.ok) throw new Error(`Upload failed: ${response.status} ${response.statusText}`);
                 localStorage.setItem('timecard_cloud_data', JSON.stringify(syncData));
-
-                // Update metadata
                 const metadata = getSyncMetadata() || initializeSyncMetadata();
                 metadata.lastSyncTime = new Date().toISOString();
                 metadata.cloudVersion = syncData.metadata.cloudVersion;
                 metadata.syncStatus = 'synced';
                 metadata.lastError = null;
                 saveSyncMetadata(metadata);
-
                 lastSyncTime = new Date();
                 saveSyncSettings();
                 updateSyncUI('synced');
-                
-                console.log('✅ Data successfully uploaded to OneDrive');
-                showAlert('Data synced to OneDrive successfully!', 'success');
-
+                if (!opts.silent) showAlert('Data synced to OneDrive successfully!', 'success');
             } catch (error) {
-                console.error('Upload error:', error);
+                console.error('Sync error:', error);
                 const metadata = getSyncMetadata() || initializeSyncMetadata();
                 metadata.syncStatus = 'error';
                 metadata.lastError = error.message;
                 saveSyncMetadata(metadata);
                 updateSyncUI('error');
-                showAlert('Failed to sync to OneDrive: ' + error.message, 'danger');
+                if (!opts.silent) showAlert('Sync error: ' + error.message, 'danger');
                 throw error;
+            } finally {
+                syncBusy = false;
+                if (syncQueuedAgain) { syncQueuedAgain = false; scheduleAutoSync(); }
             }
         }
 
@@ -10859,30 +10620,6 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
         }
 
         // ==================== END ENHANCED LOCAL-FIRST SYNC ====================
-
-        /**
-         * Override saveData to include auto-sync
-         */
-        const originalSaveDataForSync = saveData;
-        saveData = async function() {
-            if (typeof originalSaveDataForSync === 'function') {
-                originalSaveDataForSync.call(this);
-            }
-            
-            // Update sync metadata on every save (local-first approach)
-            await updateSyncMetadataOnChange();
-            
-            // Auto-sync after save if enabled
-            if (autoSyncEnabled && isOnline) {
-                setTimeout(async () => {
-                    try {
-                        await syncToOneDriveEnhanced();
-                    } catch (e) {
-                        console.log('Auto-sync skipped:', e.message);
-                    }
-                }, 1000); // Debounce auto-sync
-            }
-        };
 
         /**
          * Initialize OneDrive sync on page load
