@@ -1797,6 +1797,23 @@
                 <span id="syncStatusText"></span>
             </div>
 
+
+            <!-- Personal sync: no sign-in, no server -->
+            <div id="fileSyncPanel" style="margin-top: 15px; padding: 15px; border-radius: 8px; background: var(--section-bg); border: 1px dashed #9aa5b1;">
+                <div style="font-weight: 700; margin-bottom: 4px;">📁 Personal sync (no sign-in, no server)</div>
+                <div style="font-size: 0.85em; color: var(--text-secondary); margin-bottom: 10px;">
+                    Keeps one sync file in a folder that <em>your own</em> cloud app already syncs (personal OneDrive, Dropbox, iCloud Drive, Google Drive, Syncthing, a USB stick…). The app only reads/writes that file on this device; your sync app moves it between devices. A running timer is shared too: start or stop it on any linked device and the others follow within a few seconds (as fast as your sync app delivers the file).
+                </div>
+                <div class="action-buttons" style="margin: 0;">
+                    <button class="btn btn-success" id="fileSyncLinkBtn" onclick="toggleFileSyncLink()">📁 Link Sync File</button>
+                    <button class="btn btn-primary" id="fileSyncNowBtn" onclick="fileSyncClick()" style="display: none;">🔄 Sync File Now</button>
+                    <button class="btn btn-info" onclick="exportSyncFile()">⬇️ Export Sync File</button>
+                    <button class="btn btn-info" onclick="document.getElementById('mergeSyncFile').click()">⬆️ Merge Sync File</button>
+                </div>
+                <div id="fileSyncStatus" style="margin-top: 10px; font-size: 0.9em;"></div>
+            </div>
+            <input type="file" id="mergeSyncFile" accept=".json,application/json" style="display: none;" onchange="mergeSyncFile(event)">
+
             <!-- Hidden file input for import -->
             <input type="file" id="importFile" accept=".xlsx,.xls" style="display: none;" onchange="importFromExcel(event)">
 
@@ -2089,6 +2106,7 @@
             startRealtimeTimerSync();
             startActiveTimerNotifications();
             persistRunningTimerState();
+            shareLocalTimer();       // live timer over the sync file
         }
         function findOrCreateEntry(list, pnf, proj, task) {
             let entry = list.find(e => e.projectNameFilter === pnf && e.project === proj && e.task === task);
@@ -2291,6 +2309,8 @@
             
             // Process any queued offline changes
             await processOfflineQueue();
+            startFileSyncLoops(); // 3 s poll of the linked sync file
+            initFileSync(); // personal-file sync (no sign-in)
         };
 
         async function refreshFromCloudOnReturn(reason) {
@@ -3438,6 +3458,7 @@
                     // User cancelled
                     return;
                 }
+                if (startTime !== null) return;   // a timer from another device was adopted while the comment dialog was open
                 comment = userComment;
                 // Update the comment field
                 document.getElementById('comment').value = comment;
@@ -3491,6 +3512,7 @@
             startRealtimeTimerSync();
             startActiveTimerNotifications();
             persistRunningTimerState();
+            shareLocalTimer();       // live timer over the sync file
         }
 
         // Auto-stop timer (called when page closes/refreshes)
@@ -3585,6 +3607,7 @@
                 return;
             }
 
+            const sharedStopSnap = sharedTimerId ? { id: sharedTimerId, startTime: startTime } : null;
             // If timer is mirrored from another device, claim ownership first.
             if (timerOwnerDeviceId && timerOwnerDeviceId !== instanceId) {
               try {
@@ -3725,11 +3748,15 @@
             timerOwnerDeviceId = null;
             stopActiveTimerNotifications();
             clearRunningTimerState();
+
+            // tell the other devices (they merge the entry just saved and clear their timers)
+            if (sharedStopSnap) publishSharedTimer('stopped', sharedStopSnap);
         }
 
         // Update timer display
         function updateTimerDisplay() {
             if (!startTime) return;
+            sharedTimerTick();
 
             // Calculate total time for current project/task today (including current session)
             let projectTotalSeconds = 0;
@@ -4398,6 +4425,7 @@
 
         // Reset timer (clear form and timer)
         function resetTimer() {
+            const resetSnap = sharedTimerId && startTime !== null ? { id: sharedTimerId, startTime: startTime } : null;
             clearInterval(timerInterval);
             stopRealtimeTimerSync();
             stopActiveTimerNotifications();
@@ -4418,6 +4446,7 @@
             document.getElementById('projectName').value = '';
             document.getElementById('taskName').value = '';
             document.getElementById('comment').value = '';
+            if (resetSnap) publishSharedTimer('stopped', resetSnap);
         }
 
         // Edit timer display manually
@@ -6581,6 +6610,7 @@
                 try { await saveDataSecurely(); } catch (e) { console.error(e); }
                 try { await updateSyncMetadataOnChange(); } catch (e) { console.error(e); }
                 scheduleAutoSync();
+                scheduleFileSync();
             })();
         }
         let autoSyncTimer = null;
@@ -8501,6 +8531,9 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
                 if (oneDriveAccount) {
                     // otherwise the next sync would merge the cloud copy straight back in
                     syncToOneDriveEnhanced({ overwrite: true, silent: true }).catch(e => console.log('Cloud clear skipped:', e.message));
+                }
+                if (fileSyncHandle) {
+                    fileSyncNow({ overwrite: true }).catch(e => console.log('File clear skipped:', e.message));
                 }
                 updateDropdowns();
                 updateSummary();
@@ -10517,7 +10550,7 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
                     cloud = await fetchCloudData(token);
                     if (cloud) {
                         const merged = await intelligentMergeV2(snapshotLocalForSync(), cloud);
-                        applyCloudData(merged);
+                        if (applyCloudData(merged)) scheduleFileSync();
                     }
                 }
                 lastCloudSnapshot = cloud;
@@ -10640,6 +10673,512 @@ Type "DELETE ALL" (in capital letters) to confirm:`;
                 }
             }, 2000); // Wait 2 seconds after page load
         });
+
+        // ==================== LIVE TIMER OVER THE SYNC FILE ====================
+        // The sync file carries one "sharedTimer" record: {id, status: running|stopped, startTime, fields, updatedAt...}.
+        // Start  -> record written at once ("running").  Other devices adopt it on their next poll (3 s) and show the
+        //           same running timer.  Stop on ANY device -> that device records the time entry once and writes
+        //           "stopped"; the others see it, merge the entry and clear their timer WITHOUT recording again.
+        // A running timer is refreshed every 60 s (heartbeat) so a timer left behind by a dead device is not adopted.
+        // Transport latency = how fast your sync client (OneDrive/Dropbox/Syncthing/...) moves the file.
+        const SHARED_TIMER_KEY = 'timecard_shared_timer';
+        const SHARED_TIMER_ID_KEY = 'timecard_shared_timer_id';
+        const SHARED_HANDLED_KEY = 'timecard_shared_handled';
+        const SHARED_ADOPT_MAX_AGE_MS = 10 * 60 * 1000;
+        const SHARED_HEARTBEAT_MS = 60 * 1000;
+        const FILESYNC_POLL_MS = 3000;
+        let sharedTimerId = null;
+        try { sharedTimerId = localStorage.getItem(SHARED_TIMER_ID_KEY) || null; } catch (e) {}
+        let sharedPubSig = '';
+        let lastSharedPublishAt = 0;
+        let sharedConflictWarnedFor = null;
+        let fileSyncSeenSig = '';
+
+        function getSharedTimer() {
+            try { return JSON.parse(localStorage.getItem(SHARED_TIMER_KEY) || 'null'); } catch (e) { return null; }
+        }
+        function setSharedTimer(rec) {
+            if (rec) localStorage.setItem(SHARED_TIMER_KEY, JSON.stringify(rec)); else localStorage.removeItem(SHARED_TIMER_KEY);
+        }
+        function setSharedTimerId(id) {
+            sharedTimerId = id || null;
+            if (sharedTimerId) localStorage.setItem(SHARED_TIMER_ID_KEY, sharedTimerId); else localStorage.removeItem(SHARED_TIMER_ID_KEY);
+        }
+        function getHandledTimers() {
+            try { return JSON.parse(localStorage.getItem(SHARED_HANDLED_KEY) || '[]'); } catch (e) { return []; }
+        }
+        function isTimerHandled(id) { return !!id && getHandledTimers().includes(id); }
+        function markTimerHandled(id) {
+            if (!id) return;
+            const l = getHandledTimers().filter(x => x !== id);
+            l.push(id);
+            localStorage.setItem(SHARED_HANDLED_KEY, JSON.stringify(l.slice(-40)));
+        }
+        function sharedSig() { return String(startTime); }
+
+        // Same timer: "stopped" wins.  Different timers: a running one beats a stopped one; otherwise the later start wins.
+        function mergeSharedTimer(a, b) {
+            if (!a) return b || null;
+            if (!b) return a;
+            if (a.id === b.id) {
+                if (a.status !== b.status) return a.status === 'stopped' ? a : b;
+                return (Date.parse(a.updatedAt) || 0) >= (Date.parse(b.updatedAt) || 0) ? a : b;
+            }
+            if (a.status !== b.status) return a.status === 'running' ? a : b;
+            return (a.startTime || 0) >= (b.startTime || 0) ? a : b;
+        }
+        function shareLocalTimer() {
+            if (startTime === null || !fileSyncHandle) return;
+            if (timerOwnerDeviceId && timerOwnerDeviceId !== instanceId) return;
+            if (!sharedTimerId) setSharedTimerId('t' + startTime + '_' + String(instanceId || 'x').slice(-6));
+            return publishSharedTimer('running');
+        }
+        async function publishSharedTimer(status, snap) {
+            const id = snap ? snap.id : sharedTimerId;
+            if (!id) return;
+            const prev = getSharedTimer();
+            const now = new Date().toISOString();
+            const rec = {
+                id: id,
+                status: status,
+                startTime: snap ? snap.startTime : startTime,
+                projectNameFilter: document.getElementById('projectNameFilter').value,
+                project: document.getElementById('projectName').value,
+                task: document.getElementById('taskName').value,
+                comment: document.getElementById('comment').value,
+                startedBy: (prev && prev.id === id && prev.startedBy) || instanceId,
+                updatedBy: instanceId,
+                updatedAt: now
+            };
+            if (status === 'stopped') {
+                rec.stoppedBy = instanceId;
+                rec.stoppedAt = now;
+                markTimerHandled(id);
+                setSharedTimerId(null);
+            } else {
+                lastSharedPublishAt = Date.now();
+                sharedPubSig = sharedSig();
+            }
+            setSharedTimer(rec);
+            if (!fileSyncHandle) return;
+            // immediate write (not the 2 s debounce) - a start/stop should reach the other devices ASAP
+            return fileSyncNow({ interactive: fileSyncState === 'needs-permission' }).catch(() => {});
+        }
+        // called every second from updateTimerDisplay: heartbeat + publish edits (manual time change, comment restart...)
+        function sharedTimerTick() {
+            if (!fileSyncHandle || !sharedTimerId || startTime === null) return;
+            if (timerOwnerDeviceId && timerOwnerDeviceId !== instanceId) return;
+            if (sharedSig() !== sharedPubSig || Date.now() - lastSharedPublishAt >= SHARED_HEARTBEAT_MS) {
+                lastSharedPublishAt = Date.now();      // prevents overlapping publishes
+                publishSharedTimer('running');
+            }
+        }
+        function adoptSharedTimer(rec) {
+            clearInterval(timerInterval);
+            startTime = rec.startTime;
+            manualTimeOffset = 0;
+            isContinuingLastBlock = false;
+            timerOwnerDeviceId = instanceId;           // this device can now stop it and record the entry
+            setSharedTimerId(rec.id);
+            sharedPubSig = sharedSig();
+            document.getElementById('projectNameFilter').value = rec.projectNameFilter || '';
+            document.getElementById('projectName').value = rec.project || '';
+            document.getElementById('taskName').value = rec.task || '';
+            document.getElementById('comment').value = rec.comment || '';
+            lastCommentValue = (rec.comment || '').trim();
+            document.getElementById('startBtn').disabled = true;
+            document.getElementById('stopBtn').disabled = false;
+            document.getElementById('projectNameFilter').disabled = true;
+            document.getElementById('projectName').disabled = true;
+            document.getElementById('taskName').disabled = true;
+            document.getElementById('timerStatus').textContent = `Timer started on another device: ${rec.projectNameFilter || ''} - ${rec.project || ''} - ${rec.task || ''} (Started: ${formatClockTime(new Date(startTime))})`;
+            timerInterval = setInterval(updateTimerDisplay, 1000);
+            updateTimerDisplay();
+            startWeekViewRefresh();
+            startActiveTimerNotifications();
+            persistRunningTimerState();
+            refreshWeekViewIfIdle();
+            if (miniWindowActive) updateMiniWindowInfo();
+            showAlert('Timer started on another device - now running here too. Stop it on either device.', 'info');
+        }
+        // The timer was stopped elsewhere: that device recorded the entry (already merged in), so only clear the UI.
+        function discardLocalTimerAfterRemoteStop(rec) {
+            clearInterval(timerInterval);
+            timerInterval = null;
+            markTimerHandled(rec.id);
+            setSharedTimerId(null);
+            startTime = null;
+            manualTimeOffset = 0;
+            timerOwnerDeviceId = null;
+            document.getElementById('timerDisplay').textContent = '00:00:00';
+            document.getElementById('timerStatus').textContent = 'Ready to start (Click time to edit)';
+            document.getElementById('startBtn').disabled = false;
+            document.getElementById('stopBtn').disabled = true;
+            document.getElementById('projectNameFilter').disabled = false;
+            document.getElementById('projectName').disabled = false;
+            document.getElementById('taskName').disabled = false;
+            document.getElementById('comment').disabled = false;
+            stopRealtimeTimerSync();
+            stopActiveTimerNotifications();
+            stopWeekViewRefresh();
+            clearRunningTimerState();
+            loadData();
+            updateSummary();
+            updateWeekView();
+            if (miniWindowActive) updateMiniWindowInfo();
+            showAlert('Timer was stopped on another device - its time is on your timecard.', 'success');
+        }
+        function applySharedTimer(rec) {
+            const running = startTime !== null;
+            if (running && timerOwnerDeviceId && timerOwnerDeviceId !== instanceId) return;   // OneDrive-mirrored timer
+            if (running && !sharedTimerId) {
+                // a timer that was started before the file was linked: share it unless someone else is already running one
+                if (rec && rec.status === 'running' && !isTimerHandled(rec.id)) {
+                    if (sharedConflictWarnedFor !== rec.id) {
+                        sharedConflictWarnedFor = rec.id;
+                        showAlert('⚠️ Timer conflict: another device is running a different timer (' + (rec.projectNameFilter || '') + ' - ' + (rec.task || '') + '). Stop one of them.', 'warning');
+                    }
+                } else shareLocalTimer();
+                return;
+            }
+            if (!rec) return;
+            if (rec.status === 'running') {
+                if (running && sharedTimerId === rec.id) {
+                    // same timer: follow a start-time change made on another device (manual time edit / comment restart)
+                    if (rec.updatedBy !== instanceId && rec.startTime && rec.startTime !== startTime && (Date.parse(rec.updatedAt) || 0) > lastSharedPublishAt) {
+                        startTime = rec.startTime;
+                        sharedPubSig = sharedSig();
+                        const cf = document.getElementById('comment');
+                        if (document.activeElement !== cf) cf.value = rec.comment || '';
+                        persistRunningTimerState();
+                        updateTimerDisplay();
+                        refreshWeekViewIfIdle();
+                    }
+                    return;
+                }
+                if (running) {
+                    if (sharedConflictWarnedFor !== rec.id && !isTimerHandled(rec.id)) {
+                        sharedConflictWarnedFor = rec.id;
+                        showAlert('⚠️ Timer conflict: another device started a different timer (' + (rec.projectNameFilter || '') + ' - ' + (rec.task || '') + '). Stop one of them.', 'warning');
+                    }
+                    return;
+                }
+                if (isTimerHandled(rec.id)) return;
+                if (Date.now() - (Date.parse(rec.updatedAt) || 0) > SHARED_ADOPT_MAX_AGE_MS) return;   // abandoned timer
+                if (!rec.startTime || !rec.task) return;
+                adoptSharedTimer(rec);
+            } else {
+                markTimerHandled(rec.id);
+                if (running && sharedTimerId === rec.id) discardLocalTimerAfterRemoteStop(rec);
+            }
+        }
+        async function fileSyncSig() {
+            const f = await fileSyncHandle.getFile();
+            return f.lastModified + ':' + f.size;
+        }
+        // Every 3 s: has the file changed on disk (sync client delivered a new version)? Then merge + apply.
+        let fileSyncPollCount = 0;
+        async function fileSyncPoll() {
+            if (!fileSyncHandle || fileSyncBusy || document.hidden) return;
+            try {
+                if (!(await ensureFilePermission(false))) {
+                    if (fileSyncState !== 'needs-permission') setFileSyncState('needs-permission');
+                    return;
+                }
+                fileSyncPollCount++;
+                const sig = await fileSyncSig();
+                if (sig !== fileSyncSeenSig || fileSyncPollCount % 40 === 0) await fileSyncNow({});
+            } catch (e) { /* transient (file being replaced by the sync client) - try again next tick */ }
+        }
+        function startFileSyncLoops() {
+            if (window._fileSyncLoops) return;
+            window._fileSyncLoops = true;
+            setInterval(fileSyncPoll, FILESYNC_POLL_MS);
+            document.addEventListener('visibilitychange', () => { if (!document.hidden) fileSyncPoll(); });
+            window.addEventListener('focus', fileSyncPoll);
+        }
+        // ==================== END LIVE TIMER ====================
+
+        // ==================== FILE-BASED SYNC (personal cloud, no sign-in) ====================
+        // The user links ONE json file (File System Access API: Chrome/Edge desktop + Android Chrome).
+        // Whatever sync client already lives on that folder (personal OneDrive, Dropbox, iCloud, Syncthing...)
+        // moves it between devices. The app merges with the same logic as the OneDrive sync, so the two
+        // methods can be used side by side. No tokens, no Microsoft sign-in, no network access.
+        // Browsers without the API (iPhone Safari, Firefox) use Export / Merge Sync File instead.
+        const FILESYNC_DB = 'timecard-filesync';
+        const FILESYNC_STORE = 'handles';
+        const FILESYNC_FLAG = 'timecard_filesync_on';
+        const FILESYNC_LAST = 'timecard_filesync_last';
+        let fileSyncHandle = null;
+        let fileSyncBusy = false, fileSyncQueued = false, fileSyncTimer = null;
+        let fileSyncState = 'off';      // off | linked | needs-permission | syncing | error
+        let fileSyncError = '';
+        let fileSyncLastPull = 0;
+
+        function fileSyncSupported() {
+            return typeof window.showSaveFilePicker === 'function' && typeof window.showOpenFilePicker === 'function' && !!window.indexedDB;
+        }
+        function fsIdb() {
+            return new Promise((resolve, reject) => {
+                const r = indexedDB.open(FILESYNC_DB, 1);
+                r.onupgradeneeded = () => r.result.createObjectStore(FILESYNC_STORE);
+                r.onsuccess = () => resolve(r.result);
+                r.onerror = () => reject(r.error);
+            });
+        }
+        async function fsIdbGet(key) {
+            const db = await fsIdb();
+            return new Promise((resolve, reject) => {
+                const q = db.transaction(FILESYNC_STORE).objectStore(FILESYNC_STORE).get(key);
+                q.onsuccess = () => resolve(q.result);
+                q.onerror = () => reject(q.error);
+            });
+        }
+        async function fsIdbSet(key, val) {
+            const db = await fsIdb();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(FILESYNC_STORE, 'readwrite');
+                tx.objectStore(FILESYNC_STORE).put(val, key);
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+            });
+        }
+        async function fsIdbDel(key) {
+            const db = await fsIdb();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(FILESYNC_STORE, 'readwrite');
+                tx.objectStore(FILESYNC_STORE).delete(key);
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+            });
+        }
+        function setFileSyncState(state, err) {
+            fileSyncState = state;
+            fileSyncError = err || '';
+            updateFileSyncUI();
+        }
+        function updateFileSyncUI() {
+            const linkBtn = document.getElementById('fileSyncLinkBtn');
+            const nowBtn = document.getElementById('fileSyncNowBtn');
+            const st = document.getElementById('fileSyncStatus');
+            if (!linkBtn || !nowBtn || !st) return;
+            const supported = fileSyncSupported();
+            linkBtn.style.display = supported ? '' : 'none';
+            const linked = !!fileSyncHandle;
+            linkBtn.textContent = linked ? '📁 Unlink Sync File' : '📁 Link Sync File';
+            linkBtn.className = linked ? 'btn btn-secondary' : 'btn btn-success';
+            nowBtn.style.display = linked ? '' : 'none';
+            const name = linked ? fileSyncHandle.name : '';
+            const last = localStorage.getItem(FILESYNC_LAST);
+            let text, bg, fg;
+            if (!supported) {
+                text = 'ℹ️ This browser cannot link a file. Use Export Sync File on one device and Merge Sync File on the other (works everywhere, incl. iPhone).';
+                bg = '#f1f3f5'; fg = '#495057';
+            } else if (!linked) {
+                text = '📁 No sync file linked';
+                bg = '#f1f3f5'; fg = '#495057';
+            } else if (fileSyncState === 'syncing') {
+                text = `🔄 Syncing with ${name}...`; bg = '#e3f2fd'; fg = '#1976d2';
+            } else if (fileSyncState === 'needs-permission') {
+                text = `🔒 ${name}: click "Sync File Now" to allow access again (the browser asks once per session).`; bg = '#fff8e1'; fg = '#8a6d00';
+            } else if (fileSyncState === 'error') {
+                text = `❌ ${name}: ${fileSyncError}`; bg = '#ffebee'; fg = '#c62828';
+            } else {
+                text = `✅ Synced with ${name}` + (last ? ` | Last sync: ${new Date(last).toLocaleTimeString()}` : '') + (sharedTimerId && startTime !== null ? ' | ⏱ live timer shared' : '');
+                bg = '#e8f5e9'; fg = '#2e7d32';
+            }
+            st.textContent = text;
+            st.style.background = bg; st.style.color = fg;
+            st.style.padding = '8px 10px'; st.style.borderRadius = '5px';
+        }
+        function buildSyncPayload() {
+            return {
+                currentWeek: localStorage.getItem(STORAGE_KEY),
+                allWeeks: localStorage.getItem(ALL_WEEKS_KEY),
+                history: localStorage.getItem(HISTORY_KEY),
+                lastTask: localStorage.getItem(LAST_TASK_KEY),
+                timerState: null,                       // OneDrive-style timer record is not used by file sync
+                sharedTimer: getSharedTimer(),          // live timer shared through the file
+                timestamp: new Date().toISOString(),
+                metadata: { fileVersion: '1.0', appVersion: '1.3.0', source: 'file-sync', deviceId: instanceId || 'unknown' }
+            };
+        }
+        async function readSyncFile(handle) {
+            const file = await handle.getFile();
+            const txt = await file.text();
+            if (!txt.trim()) return null;               // brand-new / empty file
+            let data;
+            try { data = JSON.parse(txt); }
+            catch (e) { throw new Error('file is not valid JSON (a conflicted copy?) - it was NOT overwritten'); }
+            if (!data || typeof data !== 'object' || Array.isArray(data) || (!('allWeeks' in data) && !('history' in data) && !('currentWeek' in data))) {
+                throw new Error('file is not a Time Card Tracker sync file - it was NOT overwritten');
+            }
+            return data;
+        }
+        async function ensureFilePermission(interactive) {
+            const opts = { mode: 'readwrite' };
+            try {
+                if (fileSyncHandle.queryPermission && (await fileSyncHandle.queryPermission(opts)) === 'granted') return true;
+                if (!interactive) return false;
+                return fileSyncHandle.requestPermission && (await fileSyncHandle.requestPermission(opts)) === 'granted';
+            } catch (e) { return false; }
+        }
+        // Merge the linked file into local data, then write the merged result back (only if it changed).
+        // opts: interactive (may ask for permission), manual (show a toast), overwrite (write local as-is)
+        async function fileSyncNow(opts = {}) {
+            if (!fileSyncHandle) return false;
+            if (fileSyncBusy) { fileSyncQueued = true; return false; }
+            fileSyncBusy = true;
+            try {
+                if (!(await ensureFilePermission(!!opts.interactive))) {
+                    setFileSyncState('needs-permission');
+                    if (opts.manual) showAlert('Permission to use the sync file was not granted.', 'warning');
+                    return false;
+                }
+                if (fileSyncState !== 'linked') setFileSyncState('syncing');
+                const preSig = await fileSyncSig();
+                let remote = null;
+                if (!opts.overwrite) {
+                    remote = await readSyncFile(fileSyncHandle);
+                    if (remote) {
+                        const merged = await intelligentMergeV2(snapshotLocalForSync(), remote);
+                        if (applyCloudData(merged)) scheduleAutoSync();   // changed -> also push to OneDrive if connected
+                        // live timer: merge the records, then start/stop/clear the local timer accordingly
+                        let remoteRec = remote.sharedTimer || null;
+                        if (remoteRec && remoteRec.status === 'running' && remoteRec.id !== sharedTimerId && isTimerHandled(remoteRec.id)) remoteRec = null;
+                        const mergedRec = mergeSharedTimer(getSharedTimer(), remoteRec);
+                        if (mergedRec) setSharedTimer(mergedRec);
+                        applySharedTimer(mergedRec);
+                    }
+                } else {
+                    applySharedTimer(getSharedTimer());
+                }
+                const payload = buildSyncPayload();
+                const same = (a, b) => JSON.stringify(a || null) === JSON.stringify(b || null);
+                const unchanged = remote && remote.allWeeks === payload.allWeeks && remote.history === payload.history && same(remote.sharedTimer, payload.sharedTimer);
+                let sigAfter = preSig;
+                if (!unchanged) {
+                    const w = await fileSyncHandle.createWritable();
+                    try { await w.write(JSON.stringify(payload)); await w.close(); }
+                    catch (e) { try { await w.abort(); } catch (_) {} throw e; }
+                    sigAfter = await fileSyncSig();
+                }
+                fileSyncSeenSig = sigAfter;
+                localStorage.setItem(FILESYNC_LAST, new Date().toISOString());
+                setFileSyncState('linked');
+                if (opts.manual) showAlert('Synced with ' + fileSyncHandle.name, 'success');
+                return true;
+            } catch (error) {
+                console.error('File sync error:', error);
+                setFileSyncState('error', error.message || String(error));
+                if (opts.manual) showAlert('File sync failed: ' + (error.message || error), 'danger');
+                return false;
+            } finally {
+                fileSyncBusy = false;
+                if (fileSyncQueued) { fileSyncQueued = false; setTimeout(() => { fileSyncNow({}).catch(() => {}); }, 0); }
+            }
+        }
+        function scheduleFileSync() {
+            if (!fileSyncHandle) return;
+            clearTimeout(fileSyncTimer);
+            fileSyncTimer = setTimeout(() => { fileSyncNow({}).catch(() => {}); }, 2000);
+        }
+        function fileSyncClick() {
+            if (!fileSyncHandle) return toggleFileSyncLink();
+            return fileSyncNow({ interactive: true, manual: true });
+        }
+        async function toggleFileSyncLink() {
+            if (fileSyncHandle) {
+                if (!confirm('Unlink the sync file? Your local data and the file itself are kept.')) return;
+                fileSyncHandle = null;
+                localStorage.removeItem(FILESYNC_FLAG);
+                try { await fsIdbDel('syncfile'); } catch (e) {}
+                setFileSyncState('off');
+                showAlert('Sync file unlinked.', 'info');
+                return;
+            }
+            if (!fileSyncSupported()) {
+                showAlert('This browser cannot link a file. Use Export / Merge Sync File instead.', 'warning');
+                return;
+            }
+            try {
+                const isNew = confirm('Link a sync file\n\nOK = create a NEW sync file (first device)\nCancel = choose an EXISTING sync file (e.g. one created on another device)\n\nTip: put it in a folder your personal cloud app syncs.');
+                let handle;
+                if (isNew) {
+                    handle = await window.showSaveFilePicker({
+                        suggestedName: 'timecard-tracker-sync.json',
+                        types: [{ description: 'Time Card Tracker sync file', accept: { 'application/json': ['.json'] } }]
+                    });
+                } else {
+                    [handle] = await window.showOpenFilePicker({
+                        multiple: false,
+                        types: [{ description: 'Time Card Tracker sync file', accept: { 'application/json': ['.json'] } }]
+                    });
+                    // showOpenFilePicker is read-only until we ask for write access
+                    if ((await handle.requestPermission({ mode: 'readwrite' })) !== 'granted') throw new Error('Write permission was not granted');
+                }
+                // refuse random/foreign files before linking
+                await readSyncFile(handle);
+                fileSyncHandle = handle;
+                await fsIdbSet('syncfile', handle);
+                localStorage.setItem(FILESYNC_FLAG, '1');
+                updateFileSyncUI();
+                await fileSyncNow({ interactive: true, manual: true });
+            } catch (e) {
+                if (e && e.name === 'AbortError') return;      // picker cancelled
+                console.error(e);
+                showAlert('Could not link sync file: ' + (e.message || e), 'danger');
+            }
+        }
+        async function initFileSync() {
+            updateFileSyncUI();
+            if (!fileSyncSupported() || localStorage.getItem(FILESYNC_FLAG) !== '1') return;
+            try {
+                const h = await fsIdbGet('syncfile');
+                if (!h) return;
+                fileSyncHandle = h;
+                updateFileSyncUI();
+                // silent attempt (works when the browser remembered permission); otherwise the button asks
+                await fileSyncNow({});
+            } catch (e) { console.warn('File sync init skipped:', e); }
+        }
+
+        // ----- Works in every browser: manual sync file -----
+        function exportSyncFile() {
+            const blob = new Blob([JSON.stringify(buildSyncPayload())], { type: 'application/json' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = `timecard-tracker-sync-${localDateKey(new Date())}.json`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+            showAlert('Sync file exported. Open Time Card Tracker on your other device and choose "Merge Sync File".', 'success');
+        }
+        function mergeSyncFile(event) {
+            const file = event.target.files[0];
+            event.target.value = '';
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = async () => {
+                try {
+                    let data;
+                    try { data = JSON.parse(reader.result); } catch (e) { throw new Error('not a valid JSON file'); }
+                    if (!data || typeof data !== 'object' || Array.isArray(data) || (!('allWeeks' in data) && !('history' in data))) {
+                        throw new Error('not a Time Card Tracker sync file');
+                    }
+                    const merged = await intelligentMergeV2(snapshotLocalForSync(), data);
+                    const changed = applyCloudData(merged);
+                    if (changed) { afterLocalSave(); showAlert('Sync file merged. Your data now includes everything from the file.', 'success'); }
+                    else showAlert('Already up to date - the file had nothing new.', 'info');
+                } catch (e) {
+                    showAlert('Could not merge sync file: ' + (e.message || e), 'danger');
+                }
+            };
+            reader.onerror = () => showAlert('Could not read the file.', 'danger');
+            reader.readAsText(file);
+        }
+        // ==================== END FILE-BASED SYNC ====================
 
         // ==================== END ONEDRIVE CLOUD SYNC ====================
     </script>
